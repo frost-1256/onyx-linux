@@ -162,6 +162,8 @@ stop() {
 EOS
 chmod +x /mnt/pmroot/etc/init.d/mtk-wifi
 ln -sf /etc/init.d/mtk-wifi /mnt/pmroot/etc/runlevels/default/mtk-wifi
+unzip -p "$ZIPFILE" wmtboot > /mnt/pmroot/usr/local/bin/wmtboot 2>/dev/null
+chmod +x /mnt/pmroot/usr/local/bin/wmtboot
 mkdir -p /mnt/pmroot/etc/NetworkManager/conf.d
 cat > /mnt/pmroot/etc/NetworkManager/conf.d/00-mtk-wifi.conf <<'EOS'
 # MediaTek gen4m rejects NL80211_CMD_SET_MAC during scans; keep the MAC stable.
@@ -217,6 +219,7 @@ with zipfile.ZipFile(ZIP, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
     z.writestr(zi("META-INF/com/google/android/updater-script", 0o100644), b"# shell-script zip\n")
     z.write(BOOT, "boot.img")
     z.write(ROOTFS, "rootfs.tar.gz")
+    z.write(WMTBOOT, "wmtboot")
 
 print("wrote", ZIP, os.path.getsize(ZIP), "bytes")
 with zipfile.ZipFile(ZIP) as z:

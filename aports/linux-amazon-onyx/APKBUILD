@@ -30,6 +30,7 @@ source="
 	$pkgname-$_commit.tar.gz::https://github.com/vendor-mtk-sources/Amazon-Fire_HD8_10th_Gen/archive/$_commit.tar.gz
 	$_config
 	linux4.17-gcc10-extern_YYLOC_global_declaration.patch
+	0002-pmos-dsi-debug.patch
 "
 builddir="$srcdir/Amazon-Fire_HD8_10th_Gen-$_commit/kernel/mediatek/mt8168/4.14"
 _outdir="out"
@@ -43,6 +44,125 @@ prepare() {
 		"$builddir/scripts/dtc/dtc_overlay"
 	chmod +x "$builddir/scripts/dtc/dtc_overlay"
 
+
+	# --- debug: dump kernel log to the cache partition ---
+	cat >> "$builddir/kernel/printk/printk.c" <<'PMDUMP_PRINTK'
+
+/* --- debug: linear copy of the kernel log buffer (kernel memory) --- */
+int pm_log_copy(char *dst, int len)
+{
+	mm_segment_t old;
+	int n;
+
+	old = get_fs();
+	set_fs(KERNEL_DS);
+	n = syslog_print_all(dst, len, false);
+	set_fs(old);
+	return n < 0 ? 0 : n;
+}
+PMDUMP_PRINTK
+	cat > "$builddir/drivers/misc/pmdump.c" <<'PMDUMP_C'
+#include <linux/kthread.h>
+#include <linux/delay.h>
+#include <linux/vmalloc.h>
+#include <linux/fs.h>
+#include <linux/init.h>
+#include <linux/uaccess.h>
+#include <linux/err.h>
+
+extern int pm_log_copy(char *dst, int len);
+
+static int pmdump_thread(void *unused)
+{
+	int i;
+	int delays[4] = { 6, 12, 24, 48 };
+
+	for (i = 0; i < 4; i++) {
+		char *buf;
+		struct file *f;
+		loff_t pos = (loff_t)i * 0x100000L;
+		int n;
+		mm_segment_t old;
+
+		ssleep(delays[i]);
+		buf = vmalloc(0x100000);
+		if (!buf)
+			continue;
+		n = pm_log_copy(buf, 0x100000);
+		f = filp_open("/dev/mmcblk0p16", O_WRONLY | O_LARGEFILE, 0);
+		if (IS_ERR_OR_NULL(f))
+			f = filp_open("/dev/block/platform/bootdevice/by-name/cache",
+				      O_WRONLY | O_LARGEFILE, 0);
+		if (!IS_ERR_OR_NULL(f)) {
+			old = get_fs();
+			set_fs(KERNEL_DS);
+			kernel_write(f, buf, n, &pos);
+			set_fs(old);
+			filp_close(f, NULL);
+		}
+		vfree(buf);
+	}
+	return 0;
+}
+
+static int __init pmdump_init(void)
+{
+	kthread_run(pmdump_thread, NULL, "pmdump");
+	return 0;
+}
+late_initcall(pmdump_init);
+PMDUMP_C
+	grep -q pmdump "$builddir/drivers/misc/Makefile" || \
+		echo 'obj-y += pmdump.o' >> "$builddir/drivers/misc/Makefile"
+	# pmOS: LK always appends skip_initramfs; ignore it so our initramfs runs
+	grep -v '^__setup("skip_initramfs", skip_initramfs_param);' \
+		"$builddir/init/initramfs.c" > "$builddir/init/ir.c.tmp"
+	mv "$builddir/init/ir.c.tmp" "$builddir/init/initramfs.c"
+	# pmOS: re-init the panel once DSI is running (LK state is lost when the
+	# kernel resets DISP; an init before path start never reaches the panel)
+	sed -i '4055a\	pr_info("[pmOS] post-start lcm_init ret=%d ", disp_lcm_init(pgc->plcm, 1));' \
+		"$builddir/drivers/misc/mediatek/video/mt8168/videox/primary_display.c"
+	sed -i '1309s/.*/\t\tif (1 || versions[i].crc == crcval)/' \
+		"$builddir/kernel/module.c"
+	# pmOS: accept any module regardless of symbol CRCs (used for out-of-tree
+	# diagnostic modules and the stock vendor connectivity modules)
+	sed -i '1281a\	return 1; /* pmOS: ignore module CRCs */' \
+		"$builddir/kernel/module.c"
+	# pmOS: always handle ADRP relocations (R_AARCH64_ADR_PREL_PG_HI21/NC); the
+	# Cortex-A53 843419 workaround otherwise compiles the handlers out, and the
+	# stock vendor connectivity modules need them.
+	sed -i 's/^#ifndef CONFIG_ARM64_ERRATUM_843419$/#if 1 \/* pmOS: vendor ADRP relocs *\//' \
+		"$builddir/arch/arm64/kernel/module.c"
+
+	# pmOS: symbols required by the stock MediaTek gen4m WLAN module but
+	# missing from this 4.14 tree: bcmp() (added in 5.x) and the cfg80211
+	# external-auth API (added in 4.19, used for SAE).
+	cat >> "$builddir/lib/string.c" <<'PMBCMP'
+#include <linux/export.h>
+
+int bcmp(const void *s1, const void *s2, size_t n)
+{
+	return memcmp(s1, s2, n);
+}
+EXPORT_SYMBOL(bcmp);
+PMBCMP
+	cat >> "$builddir/net/wireless/core.c" <<'PMEXTAUTH'
+
+/* pmOS: stub for the cfg80211 external auth API; not supported on 4.14. */
+int cfg80211_external_auth_request(struct wireless_dev *wdev, void *params,
+				   gfp_t gfp)
+{
+	return -EOPNOTSUPP;
+}
+EXPORT_SYMBOL(cfg80211_external_auth_request);
+PMEXTAUTH
+
+	# pmOS: the MT8168 pin controller is gated on ARCH_MT8168 (undefined in
+	# this tree) and defaults off; make it visible and default on. Without it
+	# the consys/WMT power-on path derefs a NULL pinctrl state and panics.
+	sed -i -e 's/^\tbool "Mediatek MT8168 pin control".*/\tbool "Mediatek MT8168 pin control"/' \
+		-e 's/^\tdefault ARCH_MT8168$/\tdefault y/' \
+		"$builddir/drivers/pinctrl/mediatek/Kconfig"
 	REPLACE_GCCH=0
 	. downstreamkernel_prepare
 }
@@ -65,6 +185,7 @@ package() {
 
 sha512sums="
 8cb7e01ba94ed995401b8050ba9657d906fe51639ca0bc01911c3cd37f98caf28247f606bcaae18284b1a7b6118ba84a821041d7cf8edd6a72c71f515f09027f  linux-amazon-onyx-ee3fff0040a451e8a6e3af1d2ef07952824f3b56.tar.gz
-2edbde26b474aa56225ffca1a3ca08282ef145505f1f7596a47f414542dab324ca3bdf7bbf408a8e6fba02fccba4a9f5e8707203e50dfce44542903f7aa2f71b  config-amazon-onyx.aarch64
+8eddc6f702ffb86b2fd47416aa0e4f0096c6623132cc61a711e281c360b8577455bb393df648f5efedf19c69a5893cdea7db8e6f89d891f40f58d73fa67e7d3f  config-amazon-onyx.aarch64
 27827877040007fc1c4c719f7e2e19e5c272d44972415cfc53feba0313d87e4074f8204bdb13cbc5fe21ea61bf595314b68f10c081e7b7bac3c888b60f008acf  linux4.17-gcc10-extern_YYLOC_global_declaration.patch
+70e47bd9b9cf7bec530d32b1810e71a9fd6a2e47de567728af0e4a342b118538c6586eda56ccda010d88bca62274148ba0fc07c82ab4df14add5fa09b47c3a76  0002-pmos-dsi-debug.patch
 "

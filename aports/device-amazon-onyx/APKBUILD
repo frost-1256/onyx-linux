@@ -16,6 +16,8 @@ depends="
 makedepends="devicepkg-dev"
 source="
 	deviceinfo
+	mtk-wifi.initd
+	00-mtk-wifi.conf
 "
 
 build() {
@@ -24,6 +26,10 @@ build() {
 
 package() {
 	devicepkg_package "$startdir" "$pkgname"
+	install -Dm755 "$srcdir/mtk-wifi.initd" "$pkgdir/etc/init.d/mtk-wifi"
+	install -Dm644 "$srcdir/00-mtk-wifi.conf" "$pkgdir/etc/NetworkManager/conf.d/00-mtk-wifi.conf"
+	mkdir -p "$pkgdir/etc/runlevels/default"
+	ln -sf /etc/init.d/mtk-wifi "$pkgdir/etc/runlevels/default/mtk-wifi"
 }
 
 sha512sums="
