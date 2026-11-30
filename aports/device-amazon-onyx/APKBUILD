@@ -1,0 +1,31 @@
+# Reference: <https://postmarketos.org/devicepkg>
+maintainer="shashwath <shashwath@users.noreply.github.com>"
+pkgname=device-amazon-onyx
+pkgdesc="Amazon Fire HD 8 (2020)"
+pkgver=0
+pkgrel=0
+url="https://postmarketos.org"
+license="MIT"
+arch="aarch64"
+options="!check !archcheck"
+depends="
+	android-tools-mkbootimg
+	linux-amazon-onyx
+	postmarketos-base
+"
+makedepends="devicepkg-dev"
+source="
+	deviceinfo
+"
+
+build() {
+	devicepkg_build "$startdir" "$pkgname"
+}
+
+package() {
+	devicepkg_package "$startdir" "$pkgname"
+}
+
+sha512sums="
+ec03deb25ad2d7252bebbdd46bc4044a701304b8bebe91060b9e727b58df02475375876dc044140e721108d4a563c3dcb17f4d5a6c7c3e302c81bfe2d60bb14c  deviceinfo
+"

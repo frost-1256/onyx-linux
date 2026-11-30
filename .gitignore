@@ -1,0 +1,9 @@
+# Build artifacts kept locally: too large for GitHub (>100 MB per file)
+*.zip
+*.tar.gz
+*.tgz
+*.img
+*.apk
+*.ko
+kernel-fix*
+rootfs-*

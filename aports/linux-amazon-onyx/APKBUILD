@@ -1,0 +1,70 @@
+# Reference: <https://postmarketos.org/vendorkernel>
+# Amazon source drop, kernel tree lives in kernel/mediatek/mt8168/4.14.
+# Kernel config based on: arch/arm64/configs/onyx_defconfig
+maintainer="shashwath <shashwath@users.noreply.github.com>"
+pkgname=linux-amazon-onyx
+pkgver=4.14.87
+pkgrel=0
+pkgdesc="Amazon Fire HD 8 (2020) downstream kernel (MediaTek MT8168)"
+arch="aarch64"
+_carch="arm64"
+_flavor="amazon-onyx"
+url="https://github.com/vendor-mtk-sources/Amazon-Fire_HD8_10th_Gen"
+license="GPL-2.0-only"
+options="!strip !check !tracedeps pmb:cross-native"
+makedepends="
+	bash
+	bc
+	bison
+	devicepkg-dev
+	dtc
+	flex
+	linux-headers
+	openssl-dev
+	perl
+	xz
+"
+_commit="ee3fff0040a451e8a6e3af1d2ef07952824f3b56"
+_config="config-$_flavor.$arch"
+source="
+	$pkgname-$_commit.tar.gz::https://github.com/vendor-mtk-sources/Amazon-Fire_HD8_10th_Gen/archive/$_commit.tar.gz
+	$_config
+	linux4.17-gcc10-extern_YYLOC_global_declaration.patch
+"
+builddir="$srcdir/Amazon-Fire_HD8_10th_Gen-$_commit/kernel/mediatek/mt8168/4.14"
+_outdir="out"
+
+prepare() {
+	default_prepare
+	# The vendor tree ships a prebuilt x86-64 scripts/dtc/dtc_overlay binary,
+	# which cannot execute on this aarch64 host. Use the system dtc instead
+	# (it supports the same -@ overlay flags).
+	printf "#!/bin/sh\nexec /usr/bin/dtc \"\$@\"\n" > \
+		"$builddir/scripts/dtc/dtc_overlay"
+	chmod +x "$builddir/scripts/dtc/dtc_overlay"
+
+	REPLACE_GCCH=0
+	. downstreamkernel_prepare
+}
+
+build() {
+	unset LDFLAGS
+	make O="$_outdir" ARCH="$_carch" CC="${CC:-gcc}" CROSS_COMPILE= DTC_EXT=/usr/bin/dtc \
+		HOSTCFLAGS="-Wall -Wmissing-prototypes -Wstrict-prototypes -O2 -fomit-frame-pointer -std=gnu89 -fcommon" \
+		KCFLAGS="-Wno-error -Wno-incompatible-pointer-types -Wno-int-conversion \
+			-Wno-implicit-function-declaration -Wno-implicit-int -Wno-return-mismatch" \
+		KBUILD_BUILD_VERSION="$((pkgrel + 1))-postmarketOS" V=1
+}
+
+package() {
+	downstreamkernel_package "$builddir" "$pkgdir" "$_carch" "$_flavor" "$_outdir"
+
+	make O="$_outdir" ARCH="$_carch" CROSS_COMPILE= INSTALL_MOD_STRIP=1 \
+		INSTALL_MOD_PATH="$pkgdir" modules_install
+}
+
+sha512sums="
+8cb7e01ba94ed995401b8050ba9657d906fe51639ca0bc01911c3cd37f98caf28247f606bcaae18284b1a7b6118ba84a821041d7cf8edd6a72c71f515f09027f  linux-amazon-onyx-ee3fff0040a451e8a6e3af1d2ef07952824f3b56.tar.gz
+2edbde26b474aa56225ffca1a3ca08282ef145505f1f7596a47f414542dab324ca3bdf7bbf408a8e6fba02fccba4a9f5e8707203e50dfce44542903f7aa2f71b  config-amazon-onyx.aarch64
+27827877040007fc1c4c719f7e2e19e5c272d44972415cfc53feba0313d87e4074f8204bdb13cbc5fe21ea61bf595314b68f10c081e7b7bac3c888b60f008acf  linux4.17-gcc10-extern_YYLOC_global_declaration.patch
+"

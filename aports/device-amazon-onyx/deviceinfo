@@ -1,0 +1,34 @@
+# Reference: <https://postmarketos.org/deviceinfo>
+# Amazon Fire HD 8 (2020), MediaTek MT8168, 8" 800x1280
+deviceinfo_format_version="0"
+deviceinfo_name="Amazon Fire HD 8 (2020)"
+deviceinfo_manufacturer="Amazon"
+deviceinfo_codename="amazon-onyx"
+deviceinfo_year="2020"
+deviceinfo_arch="aarch64"
+
+# Device related
+deviceinfo_chassis="tablet"
+deviceinfo_external_storage="true"
+deviceinfo_screen_width="800"
+deviceinfo_screen_height="1280"
+
+# Bootloader related. Values extracted with `pmbootstrap bootimg_analyze`
+# from the LineageOS boot.img for this device (Android boot header v1).
+deviceinfo_flash_method="fastboot"
+deviceinfo_generate_bootimg="true"
+deviceinfo_header_version="1"
+deviceinfo_flash_pagesize="2048"
+deviceinfo_flash_offset_base="0x40078000"
+deviceinfo_flash_offset_kernel="0x00008000"
+deviceinfo_flash_offset_ramdisk="0x14f88000"
+deviceinfo_flash_offset_second="0xbff88000"
+deviceinfo_flash_offset_tags="0x13f88000"
+# The vendor kernel builds Image.gz-dtb with all 5 onyx DTBs already appended
+# (proto/hvt/evt/dvt/pvt1_1), exactly like the stock boot.img, so pmbootstrap
+# must not append another DTB on its own.
+deviceinfo_append_dtb="false"
+deviceinfo_kernel_cmdline="bootopt=64S3,32N2,64N2"
+
+# Kernel modules / display
+deviceinfo_drm="true"
