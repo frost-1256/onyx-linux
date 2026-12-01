@@ -17,13 +17,18 @@ import zipfile, os, hashlib
 OUT = "/Users/shashwath/Documents/Amazon Fire 8 LineageOS/pmos-out"
 ZIP = os.path.join(OUT, "pmos-amazon-onyx-x11.zip")
 BOOT = os.path.join(OUT, "boot-pmos11.img")
-WMTBOOT = "/Users/shashwath/pmos-dsiprobe/wmtboot"
+WMTBOOT = "/Users/shashwath/pmos-dsiprobe/wmtboot-1145.new"
 ROOTFS = os.path.join(OUT, "rootfs-x11.tar.gz")
 
 PW_HASH = "$6$pmos147$OevJIrZ7YEWfDOEZ/cdUwyHwFxGO8mqUhkX8GwSaCDplxdvkkxPJp4F8WLQp1aqGDbOBcmewa1V03BLwcJROD/"
 PUBKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPfLA/H7UtG28K6RGOI+3qD5MuWFgkQ5GK2ETtIkoB+n onyx-pmos"
 
 UPD = r"""#!/sbin/sh
+# TWRP's busybox ash stages here-documents through $TMPDIR, which is unset in
+# the installer environment: every heredoc came out as an empty file.
+TMPDIR=/tmp
+export TMPDIR
+mkdir -p "$TMPDIR"
 # postmarketOS installer for Amazon Fire HD 8 (2020) / amazon-onyx
 # X11 (fbdev) user interface, OpenRC, SSH over USB.
 OUTFD=$2
@@ -69,6 +74,17 @@ if [ $? -ne 0 ]; then
 	exit 1
 fi
 
+# The rootfs tarball ships no mount point directories; without /run OpenRC
+# cannot initialise and the boot hangs forever at the splash.
+ui_print "Creating mount point directories..."
+mkdir -p /mnt/pmroot/run /mnt/pmroot/tmp /mnt/pmroot/dev /mnt/pmroot/proc \
+	/mnt/pmroot/sys /mnt/pmroot/var/log /mnt/pmroot/var/tmp
+chmod 755 /mnt/pmroot/run /mnt/pmroot/dev
+chmod 555 /mnt/pmroot/proc /mnt/pmroot/sys
+chmod 1777 /mnt/pmroot/tmp /mnt/pmroot/var/tmp
+chmod 755 /mnt/pmroot/var/log
+[ -d /mnt/pmroot/run ] && [ -d /mnt/pmroot/tmp ] || { ui_print "! mount point dirs missing"; exit 1; }
+
 ui_print "Applying device fixes..."
 printf '/dev/mmcblk0p19 / ext4 defaults,noatime 0 1\n' > /mnt/pmroot/etc/fstab
 sed -i 's|^root:[^:]*:|root:PWHASH:|' /mnt/pmroot/etc/shadow
@@ -80,15 +96,22 @@ chmod 700 /mnt/pmroot/root/.ssh
 chmod 600 /mnt/pmroot/root/.ssh/authorized_keys
 
 # USB networking: keep the host-NAT default route and DNS across reboots
+# USB networking: device address, host-NAT default route and DNS across reboots
 cat > /mnt/pmroot/etc/init.d/usbnet <<'EOS'
 #!/sbin/openrc-run
-description="Internet over the USB link (NAT on the host)"
+description="USB networking: device address and internet over the USB link"
 depend() { need localmount; after unudhcpd.usb0 network; }
 start() {
+	ebegin "Configuring usb0 address"
+	ip link set usb0 up 2>/dev/null
+	# the initramfs configures usb0 without a prefix length, leaving a stale /16
+	ip addr del 172.16.42.1/16 dev usb0 2>/dev/null
+	ip addr replace 172.16.42.1/24 dev usb0
+	eend $?
 	ebegin "Configuring USB upstream route and DNS"
 	ip route replace default via 172.16.42.2 dev usb0 mtu 1300 2>/dev/null
 	printf "nameserver 1.1.1.1\nnameserver 9.9.9.9\n" > /etc/resolv.conf
-	eend $?
+	eend 0
 }
 stop() {
 	ebegin "Removing USB upstream route"
@@ -97,6 +120,12 @@ stop() {
 }
 EOS
 chmod +x /mnt/pmroot/etc/init.d/usbnet
+[ -s /mnt/pmroot/etc/init.d/usbnet ] || { ui_print "! usbnet script is empty"; exit 1; }
+# the unudhcpd package defaults to a mistyped DHCP server address
+for f in /mnt/pmroot/etc/init.d/unudhcpd /mnt/pmroot/etc/init.d/unudhcpd.usb0 \
+	/mnt/pmroot/etc/runlevels/boot/unudhcpd.usb0; do
+	[ -f "$f" ] && sed -i 's/UNUDHCPD_SERVER:-172.16.41.1/UNUDHCPD_SERVER:-172.16.42.1/' "$f"
+done
 mkdir -p /mnt/pmroot/etc/runlevels/default
 ln -sf /etc/init.d/usbnet /mnt/pmroot/etc/runlevels/default/usbnet
 printf 'nameserver 1.1.1.1\nnameserver 9.9.9.9\n' > /mnt/pmroot/etc/resolv.conf
@@ -118,52 +147,97 @@ devnode() {
 	return 0
 }
 start() {
-	ebegin "Loading MediaTek connectivity modules"
-	rev=$(uname -r)
-	v=/lib/modules/$rev/vendor
-	insmod "$v/mt8168_common.ko" 2>/dev/null || modprobe mt8168_common 2>/dev/null
-	if [ -x /usr/local/bin/wmtboot ]; then
-		# detect the chip, set the SoC chip id and bring the WMT core up
-		/usr/local/bin/wmtboot init >/dev/null 2>&1
-		insmod "$v/mt8168_wlan_adaptor.ko" 2>/dev/null
-		insmod "$v/mt8168_wlan.ko" 2>/dev/null
-		sleep 1
-		/usr/local/bin/wmtboot on >/dev/null 2>&1
+	ebegin "Loading the WMT connectivity core"
+	# The stock FireOS vendor image ships wmt_drv/wmt_chrdev_wifi/wlan_drv_gen4m,
+	# the LineageOS build ships mt8168_*.  Load whichever set is installed.
+	v=""
+	for d in /lib/modules/$(uname -r)/vendor /lib/modules/*/vendor /lib/modules/$(uname -r); do
+		if [ -e "$d/wmt_drv.ko" ] || [ -e "$d/mt8168_common.ko" ]; then
+			v=$d
+			break
+		fi
+	done
+	if [ -z "$v" ]; then
+		eerror "no connectivity modules under /lib/modules"
+		return 1
+	fi
+
+	if [ -e "$v/wmt_drv.ko" ]; then
+		insmod "$v/wmt_drv.ko"
 	else
-		insmod "$v/mt8168_wlan_adaptor.ko" 2>/dev/null
-		insmod "$v/mt8168_wlan.ko" 2>/dev/null
+		insmod "$v/mt8168_common.ko"
+	fi
+	i=0
+	while [ $i -lt 50 ] && [ ! -e /dev/wmtdetect ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+	eend 0
+
+	# wmt_loader + wmt_launcher in one pass: chip detect, common_drv_init,
+	# WMT_SOC.cfg and ROM patch names, STP transport.  This has to happen
+	# before the WLAN modules are loaded.
+	ebegin "Configuring the connectivity MCU (wmt_loader/wmt_launcher)"
+	wmtboot init
+	eend $?
+
+	ebegin "Loading the Wi-Fi driver"
+	if [ -e "$v/wmt_chrdev_wifi.ko" ]; then
+		insmod "$v/wmt_chrdev_wifi.ko"
+		insmod "$v/wlan_drv_gen4m.ko"
+	else
+		insmod "$v/mt8168_wlan_adaptor.ko"
+		insmod "$v/mt8168_wlan.ko"
 	fi
 	eend 0
 
 	devnode /dev/stpwmt stpwmt
 	devnode /dev/wmtWifi wmtWifi
-
-	if [ -e /dev/wmtWifi ]; then
-		ebegin "Powering on the Wi-Fi core"
-		printf 1 > /dev/wmtWifi
-		eend $?
-	else
-		eerror "no /dev/wmtWifi: connectivity modules did not register"
+	i=0
+	while [ $i -lt 50 ] && [ ! -e /dev/wmtWifi ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+	if [ ! -e /dev/wmtWifi ]; then
+		eerror "no /dev/wmtWifi: the connectivity adaptor did not register"
+		wmtboot status
+		return 1
 	fi
 
+	ebegin "Powering on the Wi-Fi core"
+	wmtboot on
+	eend $?
+
 	i=0
-	while [ $i -lt 40 ] && [ ! -e /sys/class/net/wlan0 ]; do
+	while [ $i -lt 60 ] && [ ! -e /sys/class/net/wlan0 ]; do
 		sleep 0.5
 		i=$((i + 1))
 	done
-	[ -e /sys/class/net/wlan0 ] && einfo "wlan0 registered" || eerror "wlan0 did not appear"
+	if [ -e /sys/class/net/wlan0 ]; then
+		einfo "wlan0 registered"
+	else
+		eerror "wlan0 did not appear"
+		wmtboot status
+		return 1
+	fi
 	return 0
 }
+
 stop() {
 	ebegin "Powering off the Wi-Fi core"
-	printf 0 > /dev/wmtWifi 2>/dev/null
+	if [ -e /dev/wmtWifi ]; then
+		printf 0 > /dev/wmtWifi
+	fi
 	eend 0
 }
 EOS
 chmod +x /mnt/pmroot/etc/init.d/mtk-wifi
+[ -s /mnt/pmroot/etc/init.d/mtk-wifi ] || { ui_print "! mtk-wifi script is empty"; exit 1; }
 ln -sf /etc/init.d/mtk-wifi /mnt/pmroot/etc/runlevels/default/mtk-wifi
 unzip -p "$ZIPFILE" wmtboot > /mnt/pmroot/usr/local/bin/wmtboot 2>/dev/null
 chmod +x /mnt/pmroot/usr/local/bin/wmtboot
+mkdir -p /mnt/pmroot/usr/sbin
+cp /mnt/pmroot/usr/local/bin/wmtboot /mnt/pmroot/usr/sbin/wmtboot
 mkdir -p /mnt/pmroot/etc/NetworkManager/conf.d
 cat > /mnt/pmroot/etc/NetworkManager/conf.d/00-mtk-wifi.conf <<'EOS'
 # MediaTek gen4m rejects NL80211_CMD_SET_MAC during scans; keep the MAC stable.
@@ -173,6 +247,7 @@ wifi.scan-rand-mac-address=no
 [connection]
 wifi.cloned-mac-address=permanent
 EOS
+[ -s /mnt/pmroot/etc/NetworkManager/conf.d/00-mtk-wifi.conf ] || { ui_print "! NetworkManager conf is empty"; exit 1; }
 
 # Wi-Fi + touch firmware and vendor modules live on the stock vendor partition (p18)
 VENDORDEV=/dev/block/platform/bootdevice/by-name/vendor
@@ -185,7 +260,9 @@ if mount -t ext4 -o ro "$VENDORDEV" /mnt/pmvendor 2>/dev/null; then
 		[ -f "/mnt/pmvendor/firmware/$f" ] && cp "/mnt/pmvendor/firmware/$f" /mnt/pmroot/lib/firmware/
 	done
 	mkdir -p /mnt/pmroot/lib/modules/4.14.87/vendor
-	cp /mnt/pmvendor/lib/modules/mt8168_*.ko /mnt/pmroot/lib/modules/4.14.87/vendor/ 2>/dev/null
+	for m in /mnt/pmvendor/lib/modules/*.ko /mnt/pmvendor/lib/modules/*/*.ko; do
+		[ -f "$m" ] && cp "$m" /mnt/pmroot/lib/modules/4.14.87/vendor/
+	done
 	umount /mnt/pmvendor
 else
 	ui_print "! vendor partition not mountable - skipping firmware copy"
