@@ -1,11 +1,5 @@
 #!/sbin/openrc-run
-# MediaTek MT6631 (CONNSYS) Wi-Fi bring-up for amazon-onyx.
-#
-# The stock vendor modules (mt8168_common, mt8168_wlan_adaptor, mt8168_wlan)
-# are out-of-tree and register the CONNSYS char devices themselves. Wi-Fi is
-# powered on by writing "1" to /dev/wmtWifi, after which the gen4m driver
-# registers wlan0 with cfg80211.
-description="MediaTek MT6631 (CONNSYS) Wi-Fi bring-up"
+description="MediaTek MT6631 (CONSYS) Wi-Fi bring-up using the stock 4.14.87 FireOS modules"
 
 depend() {
 	need localmount
@@ -13,45 +7,58 @@ depend() {
 	before net networkmanager wpa_supplicant
 }
 
-devnode() {
-	# devtmpfs normally creates these; fall back to mknod using the major
-	# number the driver registered at probe time.
-	[ -e "$1" ] && return 0
-	major=$(awk -v n="$2" '$2 == n { print $1 }' /proc/devices 2>/dev/null)
-	[ -n "$major" ] && mknod "$1" c "$major" 0
-	return 0
-}
-
+# Stock FireOS modules are vermagic 4.14.87+ and load on this kernel. The
+# 4.14.336 modules from the vendor partition do not, so never load those.
 start() {
-	ebegin "Loading MediaTek connectivity modules"
-	for m in mt8168_common mt8168_wlan_adaptor mt8168_wlan; do
-		modprobe "$m" 2>/dev/null
+	V=""
+	for d in /lib/modules/$(uname -r)/vendor /lib/modules/*/vendor; do
+		if [ -e "$d/wmt_drv.ko" ]; then
+			V=$d
+			break
+		fi
 	done
-	eend 0
-
-	devnode /dev/stpwmt stpwmt
-	devnode /dev/wmtWifi wmtWifi
-
-	if [ -e /dev/wmtWifi ]; then
-		ebegin "Powering on the Wi-Fi core"
-		printf 1 > /dev/wmtWifi
-		eend $?
-	else
-		eerror "no /dev/wmtWifi: connectivity modules did not register"
+	if [ -z "$V" ]; then
+		eerror "wmt_drv.ko not found under /lib/modules"
+		return 1
 	fi
 
-	# the firmware download takes a moment; wlan0 appears afterwards
-	i=0
-	while [ $i -lt 30 ] && [ ! -e /sys/class/net/wlan0 ]; do
-		sleep 0.5
-		i=$((i + 1))
-	done
-	[ -e /sys/class/net/wlan0 ] && einfo "wlan0 registered" || eerror "wlan0 did not appear"
-	return 0
+	ebegin "Loading the WMT core (wmt_drv)"
+	insmod "$V/wmt_drv.ko" 2>/dev/null
+	eend 0
+
+	ebegin "Loading symbol shim, chrdev and the Wi-Fi driver"
+	# onyx_shim exports log_timer_to_vitals_v2 and the cfg80211 external-auth
+	# backport; its CRCs were patched into the driver's __versions section.
+	[ -e "$V/onyx_shim.ko" ] && insmod "$V/onyx_shim.ko" 2>/dev/null
+	insmod "$V/wmt_chrdev_wifi.ko" 2>/dev/null
+	insmod "$V/wlan_drv_gen4m.ko" 2>/dev/null || eerror "wlan_drv_gen4m.ko failed to load"
+	eend 0
+
+	# wmt_drv already registered its SDIO driver in kernel mode, so the
+	# loader's unregister/re-register step fails with EBUSY: skip it.
+	# Init is slow (CONSYS EMI setup plus a firmware request), so it runs in
+	# the background and boots are never held up by it.
+	ebegin "Starting the connectivity MCU init (background)"
+	(
+		WMTBOOT_SKIP_CLEANUP=1 timeout 180 wmtboot init 0x23
+		sleep 2
+		timeout 60 wmtboot on
+		i=0
+		while [ $i -lt 60 ] && [ ! -e /sys/class/net/wlan0 ]; do
+			sleep 0.5
+			i=$((i + 1))
+		done
+		if [ -e /sys/class/net/wlan0 ]; then
+			echo "wlan0 registered" > /dev/kmsg
+		else
+			echo "mtk-wifi: wlan0 did not appear" > /dev/kmsg
+		fi
+	) > /var/log/mtk-wifi.log 2>&1 &
+	eend 0
 }
 
 stop() {
 	ebegin "Powering off the Wi-Fi core"
-	printf 0 > /dev/wmtWifi 2>/dev/null
+	[ -e /dev/wmtWifi ] && printf 0 > /dev/wmtWifi
 	eend 0
 }
