@@ -1,0 +1,28 @@
+#!/bin/sh
+# glycin/bwrap shim for the onyx 4.14 kernel.
+#
+# gdk-pixbuf 2.44 has no built-in image loaders: every icon/thumbnail goes
+# through glycin, which runs its loader in a bubblewrap sandbox. This kernel
+# (4.14, Android) has no openat2(), so real bwrap dies with
+#   bwrap: Can't open source /usr: Function not implemented
+# and every image load fails; GTK then aborts on
+#   gtkiconhelper.c: ensure_surface_for_gicon: assertion failed
+# (that is what killed nm-applet and nm-connection-editor).
+#
+# The shim discards bwrap's options and executes the glycin loader directly.
+# The loader still gets --dbus-fd and its inherited environment, so image
+# loading works; it simply runs unsandboxed. Installed to /usr/local/bin so it
+# precedes /usr/sbin/bwrap in PATH.
+#
+# Caveat: flatpak applications started from a shell also use bwrap and will
+# therefore run without their sandbox. Use /usr/sbin/bwrap explicitly if that
+# matters.
+while [ $# -gt 0 ]; do
+	case "$1" in
+		/usr/libexec/glycin-loaders/*) exec "$@" ;;
+	esac
+	shift
+done
+
+echo "bwrap-shim: no loader path in arguments" >&2
+exit 1

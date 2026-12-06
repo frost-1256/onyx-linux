@@ -1,0 +1,25 @@
+#!/sbin/openrc-run
+description="Android paranoid-network groups (CONFIG_ANDROID_PARANOID_NETWORK)"
+
+# This kernel is the Android 4.14 kernel with CONFIG_ANDROID_PARANOID_NETWORK=y.
+# socket(AF_INET) fails with EACCES unless the caller is in group 3003 (inet);
+# AF_PACKET needs 3004 (net_raw). The Alpine/postmarketOS user database has no
+# such groups, so every application run as the desktop user (uid 10000) got
+# "socket(AF_INET,1,0): Permission denied" while root worked.
+
+depend() {
+	need localmount
+	before networkmanager
+}
+
+start() {
+	ebegin "Ensuring Android network groups (inet/net_raw)"
+	getent group 3003 >/dev/null 2>&1 || addgroup -g 3003 inet
+	getent group 3004 >/dev/null 2>&1 || addgroup -g 3004 net_raw
+	# every regular user needs AF_INET (and raw sockets for ping/dhcp tools)
+	for u in $(awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' /etc/passwd); do
+		addgroup "$u" inet 2>/dev/null
+		addgroup "$u" net_raw 2>/dev/null
+	done
+	eend 0
+}

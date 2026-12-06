@@ -36,11 +36,16 @@
  * /dev/wmtWifi (mt8168_wlan_adaptor, wmt_cdev_wifi.c): write "1" powers the
  * Wi-Fi core on.
  *
- * Usage: wmtboot [init|on|names|status] [hifconf] [firmware-dir]
+ * Usage: wmtboot [init|on|names|status|rd|wr] [args]
  *   init    wmt_loader + wmt_launcher equivalent (default)
  *   on      only write "1" to /dev/wmtWifi
  *   names   only re-apply cfg/patch names and STP mode on /dev/stpwmt
  *   status  dump the WMT driver state from /proc/driver/wmt_dbg
+ *   rd      read a consys register:      rd <base> <offset>
+ *   wr      write a consys register:     wr <base> <offset> <value>
+ *           <base> is the CONSYS_BASE_ADDRESS_INDEX number (0 = MCU,
+ *           1 = TOP_RGU, 2 = INFRACFG_AO, 3 = SPM, 4 = CONN_HIF_ON, ...),
+ *           offsets and values are hex/dec (strtoul base 0).
  */
 #include <stdio.h>
 #include <fcntl.h>
@@ -60,13 +65,49 @@
 #define WMT_MODULE_CLEANUP	0x80047705UL
 
 #define WMT_SET_PATCH_NAME	0x4008a004UL	/* _IOW(0xa0,4,char*)  */
+#define WMT_SET_PATCH_NUM	0x4004a00eUL	/* _IOW(0xa0,14,int)   */
+#define WMT_SET_PATCH_INFO	0x4008a00fUL	/* _IOW(0xa0,15,struct) */
 #define WMT_IOCTL_SET_STP_MODE	0x4004a005UL	/* _IOW(0xa0,5,int)    */
 #define WMT_WMT_CFG_NAME	0xc008a015UL	/* _IOWR(0xa0,21,char*) */
 #define WMT_SET_ROM_PATCH_INFO	0x4008a01fUL	/* _IOW(0xa0,31,char*) */
+/* _IOW(0xa0,32,char*): wmt_lib_fdb_ctrl() -> mtk_wcn_consys_reg_ctrl(),
+ * i.e. a single register read/write in one of the consys DT reg windows. */
+#define WMT_IOCTL_FDB_CTRL	0x4008a020UL
+
+/* enum CONSYS_BASE_ADDRESS_INDEX (mtk_wcn_consys_hw.h), DT "reg" order. */
+enum consys_base_index {
+	BASE_MCU = 0,		/* 0x18002000 */
+	BASE_TOP_RGU,		/* 0x10007000 */
+	BASE_INFRACFG_AO,	/* 0x10001000 */
+	BASE_SPM,		/* 0x10006000 */
+	BASE_CONN_HIF_ON,	/* 0x18007000 */
+	BASE_MISC_OFF,		/* 0x180b1000 */
+	BASE_CFG_ON,		/* 0x180a3000 */
+	BASE_CIRQ,		/* 0x180a5000 */
+	BASE_MISC_ON,		/* 0x180c1000 */
+	BASE_HIF_PDMA,		/* 0x18004000 */
+};
+
+struct wmt_fdb_ctrl {
+	unsigned int is_write;
+	unsigned int base_index;
+	unsigned int offset;
+	unsigned int value;
+};
 
 /* enum WMTDRV_TYPE_E (wmt_exp.h): BT=0 FM=1 GPS=2 WIFI=3 WMT=4 ANT=5 */
 struct wmt_rom_patch_info {
 	unsigned int type;
+	unsigned char addRess[4];
+	char patchName[256];
+};
+
+/* The MCU firmware patch, handed over as a list of WMT_PATCH_INFO entries.
+ * Without it the driver runs wmt_ctrl_patch_search(), which asks userspace
+ * over /dev/stpwmt for "srh_patch" and fails with
+ * "patch info perpare fail(-6)" when nobody answers. */
+struct wmt_patch_info {
+	unsigned int dowloadSeq;
 	unsigned char addRess[4];
 	char patchName[256];
 };
@@ -86,8 +127,40 @@ static const struct {
 } g_rom_patches[] = {
 	{ 0, "soc1_0_ram_bt_1a_1_hdr.bin" },		/* BT   */
 	{ 3, "soc1_0_ram_wifi_1a_1_hdr.bin" },		/* WIFI */
-	{ 4, "soc1_0_patch_mcu_1a_1_hdr.bin" },		/* WMT (MCU) */
+	{ 4, "soc1_0_ram_mcu_1a_1_hdr.bin" },		/* WMT (MCU) */
 };
+
+/* EMI offset of a ROM patch, from the patch file header.
+ *
+ * The stock wmt_launcher ("srh_rom_patch") reads the u32 at header offset
+ * 0x18, keeps bytes 1..3 as addRess[1..3] and zeroes addRess[0]. The kernel
+ * then computes the EMI offset as (addRess[2] << 16) | (addRess[1] << 8) |
+ * addRess[0]. For this firmware that gives BT=0x80000, WIFI=0x140000 and
+ * WMT/MCU=0x0; passing zeros instead stacks every patch at EMI+0, so the
+ * MCU ROM boots the wrong image and never publishes 0x1D1E. */
+static unsigned int rom_patch_emi_offset(const char *path, unsigned char addr[4])
+{
+	unsigned char hdr[0x1c];
+	int fd;
+	ssize_t n;
+
+	addr[0] = 0;
+	addr[1] = addr[2] = addr[3] = 0;
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return 0;
+	n = read(fd, hdr, sizeof(hdr));
+	close(fd);
+	if (n != (ssize_t)sizeof(hdr))
+		return 0;
+
+	addr[1] = hdr[0x19];
+	addr[2] = hdr[0x1a];
+	addr[3] = hdr[0x1b];
+
+	return (addr[2] << 16) | (addr[1] << 8) | addr[0];
+}
 
 /* common_drv_init() starts wmtd asynchronously, so the device node and the
  * worker are not there on the first open(). Retry instead of sleeping once. */
@@ -110,7 +183,7 @@ static void set_rom_patches(int fd, const char *dir)
 {
 	struct wmt_rom_patch_info info;
 	char path[512];
-	unsigned int i;
+	unsigned int i, off;
 	long r;
 
 	for (i = 0; i < sizeof(g_rom_patches) / sizeof(g_rom_patches[0]); i++) {
@@ -128,14 +201,43 @@ static void set_rom_patches(int fd, const char *dir)
 		snprintf(info.patchName, sizeof(info.patchName), "%s",
 			 g_rom_patches[i].file);
 
+		off = rom_patch_emi_offset(path, info.addRess);
+
 		errno = 0;
 		r = ioctl(fd, WMT_SET_ROM_PATCH_INFO, &info);
-		printf("rom_patch[%u](%s) -> %ld (errno %d)\n",
-		       info.type, info.patchName, r, errno);
+		printf("rom_patch[%u](%s) emi_offset=0x%x -> %ld (errno %d)\n",
+		       info.type, info.patchName, off, r, errno);
 	}
 }
 
-static void set_wmt_names(int fd)
+/* Register the MCU firmware patch up front. wmt_ic_soc.c's sw_init() only
+ * performs the "srh_patch" userspace lookup when patchNum is 0 or no patch
+ * info was registered, so doing this here keeps the whole bring-up in
+ * userspace-free hands once wmtboot is done. */
+static void set_mcu_patch_info(int fd, const char *dir)
+{
+	struct wmt_patch_info info;
+	char path[512];
+	unsigned int off;
+	long r;
+
+	snprintf(path, sizeof(path), "%s/%s", dir, g_patchname);
+	memset(&info, 0, sizeof(info));
+	info.dowloadSeq = 1;
+	snprintf(info.patchName, sizeof(info.patchName), "%s", g_patchname);
+	off = rom_patch_emi_offset(path, info.addRess);
+
+	errno = 0;
+	r = ioctl(fd, WMT_SET_PATCH_NUM, 1);
+	printf("patch_num(1) -> %ld (errno %d)\n", r, errno);
+
+	errno = 0;
+	r = ioctl(fd, WMT_SET_PATCH_INFO, &info);
+	printf("patch_info[1](%s) addr=0x%x -> %ld (errno %d)\n",
+	       info.patchName, off, r, errno);
+}
+
+static void set_wmt_names(int fd, const char *dir)
 {
 	char buf[NAME_MAX_LEN + 1];
 	long r;
@@ -151,6 +253,8 @@ static void set_wmt_names(int fd)
 	errno = 0;
 	r = ioctl(fd, WMT_SET_PATCH_NAME, buf);
 	printf("patch_name(%s) -> %ld (errno %d)\n", buf, r, errno);
+
+	set_mcu_patch_info(fd, dir);
 }
 
 static long set_stp_mode(int fd, unsigned long hifconf)
@@ -161,6 +265,54 @@ static long set_stp_mode(int fd, unsigned long hifconf)
 	r = ioctl(fd, WMT_IOCTL_SET_STP_MODE, hifconf);
 	printf("set_stp_mode(0x%lx) -> %ld (errno %d)\n", hifconf, r, errno);
 	return r;
+}
+
+static int fdb_cmd(int argc, char **argv)
+{
+	struct wmt_fdb_ctrl ctrl;
+	int fd, ret;
+
+	if (argc < 4) {
+		fprintf(stderr, "usage: wmtboot rd <base> <offset> | "
+			"wr <base> <offset> <value>\n");
+		return 2;
+	}
+
+	memset(&ctrl, 0, sizeof(ctrl));
+	ctrl.base_index = strtoul(argv[2], NULL, 0);
+	ctrl.offset = strtoul(argv[3], NULL, 0);
+	ctrl.is_write = !strcmp(argv[1], "wr");
+	if (ctrl.is_write) {
+		if (argc < 5) {
+			fprintf(stderr, "wr needs a value\n");
+			return 2;
+		}
+		ctrl.value = strtoul(argv[4], NULL, 0);
+	}
+
+	fd = open("/dev/stpwmt", O_RDWR);
+	if (fd < 0) {
+		fprintf(stderr, "open /dev/stpwmt: %s\n", strerror(errno));
+		return 1;
+	}
+
+	errno = 0;
+	ret = ioctl(fd, WMT_IOCTL_FDB_CTRL, &ctrl);
+	if (ret) {
+		fprintf(stderr, "fdb_ctrl(%s, base %u, off 0x%x) -> %d: %s\n",
+			ctrl.is_write ? "wr" : "rd", ctrl.base_index,
+			ctrl.offset, ret, strerror(errno));
+		close(fd);
+		return 1;
+	}
+	close(fd);
+
+	if (ctrl.is_write)
+		printf("wr base %u + 0x%x = 0x%08x\n", ctrl.base_index,
+		       ctrl.offset, ctrl.value);
+	else
+		printf("0x%08x\n", ctrl.value);
+	return 0;
 }
 
 static int dump_status(void)
@@ -196,6 +348,9 @@ int main(int argc, char **argv)
 	int do_init = 1, do_on = 1, do_status = 0;
 	unsigned long hifconf = WMT_HIFCONF_BTIF;
 	const char *dir = "/lib/firmware";
+
+	if (argc > 1 && (!strcmp(argv[1], "rd") || !strcmp(argv[1], "wr")))
+		return fdb_cmd(argc, argv);
 
 	if (argc > 1) {
 		if (!strcmp(argv[1], "init")) {
@@ -266,7 +421,7 @@ int main(int argc, char **argv)
 		fprintf(stderr, "open /dev/stpwmt: %s\n", strerror(errno));
 		return 1;
 	}
-	set_wmt_names(sfd);
+	set_wmt_names(sfd, dir);
 	set_rom_patches(sfd, dir);
 
 	if (do_init) {
