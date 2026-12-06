@@ -26,6 +26,23 @@ start() {
 	insmod "$V/wmt_drv.ko" 2>/dev/null
 	eend 0
 
+	# The gen4m driver asks request_firmware() for wifi.cfg and
+	# txpowerctrl.cfg, and looks up the RAM code and the WiFi ROM patch under
+	# names the vendor image does not use. A missing file makes the firmware
+	# loader fall back to the (absent) userspace helper and block for 60s,
+	# which times out the Wi-Fi power-on, so make sure every name resolves.
+	ebegin "Preparing gen4m firmware helpers"
+	[ -s /lib/firmware/wifi.cfg ] || \
+		echo "# pmOS: MediaTek gen4m driver defaults" > /lib/firmware/wifi.cfg
+	[ -s /lib/firmware/txpowerctrl.cfg ] || \
+		echo "# pmOS: MediaTek gen4m driver defaults" > /lib/firmware/txpowerctrl.cfg
+	[ -e /lib/firmware/WIFI_RAM_CODE_soc1_0_1a_1 ] || \
+		ln -sf WIFI_RAM_CODE_soc1_0_1a_1.bin /lib/firmware/WIFI_RAM_CODE_soc1_0_1a_1
+	[ -s /lib/firmware/mtsoc1_0_patch_e1_hdr.bin ] || \
+		cp -f /lib/firmware/soc1_0_patch_mcu_1a_1_hdr.bin \
+			/lib/firmware/mtsoc1_0_patch_e1_hdr.bin
+	eend 0
+
 	ebegin "Loading symbol shim, chrdev and the Wi-Fi driver"
 	# onyx_shim exports log_timer_to_vitals_v2 and the cfg80211 external-auth
 	# backport; its CRCs were patched into the driver's __versions section.

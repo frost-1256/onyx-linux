@@ -3,9 +3,9 @@
 
 Payload: boot-pmos7.img (working kernel: panel init after DSI start, DSI debug
          dump, unconditional module-CRC accept)
-         rootfs-x11.tar.gz (the running rootfs: Xorg fbdev + jwm + xterm +
-         matchbox-keyboard + firefox-esr, touch via libinput/evdev, xsession
-         and fbkick OpenRC services)
+         rootfs-x11.tar.gz (the running rootfs: Xorg fbdev + jwm with a touch
+         menu (nmtui/settings) + matchbox-keyboard + firefox-esr, touch via
+         libinput/evdev, xsession and fbkick OpenRC services)
 Installer fixes applied on top of the rootfs:
   - /etc/fstab entry so stage-2 does not look for a pmOS_boot partition
   - root password hash (147147) and SSH key
@@ -40,7 +40,7 @@ BOOTDEV=/dev/block/platform/bootdevice/by-name/boot
 
 ui_print "postmarketOS installer (amazon-onyx)"
 ui_print "- kernel: pmOS 4.14.87 + panel/DSI fixes, gzip initramfs"
-ui_print "- rootfs: X11 fbdev desktop (jwm), touch + on-screen keyboard"
+ui_print "- rootfs: X11 fbdev jwm desktop, touch menu + on-screen keyboard"
 ui_print "- root password 147147, SSH root@172.16.42.1 over USB"
 ui_print "- internet over USB (host must NAT 172.16.42.0/24)"
 
@@ -147,6 +147,22 @@ devnode() {
 	return 0
 }
 start() {
+	# The gen4m driver asks request_firmware() for wifi.cfg, txpowerctrl.cfg,
+	# the RAM code and the WiFi ROM patch under names the vendor image does not
+	# use. A missing file makes the loader fall back to a userspace helper that
+	# does not exist and block for 60s, which times the Wi-Fi power-on out.
+	ebegin "Preparing gen4m firmware helpers"
+	[ -s /lib/firmware/wifi.cfg ] || \
+		echo "# pmOS: MediaTek gen4m driver defaults" > /lib/firmware/wifi.cfg
+	[ -s /lib/firmware/txpowerctrl.cfg ] || \
+		echo "# pmOS: MediaTek gen4m driver defaults" > /lib/firmware/txpowerctrl.cfg
+	[ -e /lib/firmware/WIFI_RAM_CODE_soc1_0_1a_1 ] || \
+		ln -sf WIFI_RAM_CODE_soc1_0_1a_1.bin /lib/firmware/WIFI_RAM_CODE_soc1_0_1a_1
+	[ -s /lib/firmware/mtsoc1_0_patch_e1_hdr.bin ] || \
+		cp -f /lib/firmware/soc1_0_patch_mcu_1a_1_hdr.bin \
+			/lib/firmware/mtsoc1_0_patch_e1_hdr.bin
+	eend 0
+
 	ebegin "Loading the WMT connectivity core"
 	# The stock FireOS vendor image ships wmt_drv/wmt_chrdev_wifi/wlan_drv_gen4m,
 	# the LineageOS build ships mt8168_*.  Load whichever set is installed.
@@ -276,7 +292,7 @@ dd if=/tmp/pmz/boot.img of="$BOOTDEV" bs=2048 2>/dev/null || { ui_print "! dd fa
 sync
 
 ui_print "Done. Reboot to system."
-ui_print "Desktop: X11 fbdev, jwm, xterm, on-screen keyboard"
+ui_print "Desktop: X11 fbdev, jwm, Wi-Fi (nmtui), on-screen keyboard"
 ui_print "SSH over USB: root@172.16.42.1 (password 147147)"
 exit 0
 """
