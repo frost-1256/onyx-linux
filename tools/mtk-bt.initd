@@ -1,0 +1,39 @@
+#!/sbin/openrc-run
+description="MediaTek MT6631 (CONSYS) Bluetooth: bt_drv /dev/stpbt bridged to BlueZ via VHCI"
+
+# bt_drv.ko (stock FireOS vendor module, 4.14.87) exposes the BT core as
+# /dev/stpbt, carrying H:4 HCI. stpbt-bridge copies it to a /dev/vhci virtual
+# controller so bluetoothd sees a normal hci0. It waits for mtk-wifi to finish
+# the connectivity MCU init (/run/mtk-connsys-ready) before powering BT on.
+
+supervisor=supervise-daemon
+command=/usr/bin/stpbt-bridge
+command_args="-w /run/mtk-connsys-ready ${STPBT_BRIDGE_ARGS}"
+output_log=/var/log/mtk-bt.log
+error_log=/var/log/mtk-bt.log
+# a WMT chip reset makes the bridge exit; come back after the MCU recovers
+respawn_delay=5
+respawn_max=0
+
+depend() {
+	need localmount mtk-wifi
+	before bluetooth
+}
+
+start_pre() {
+	V=""
+	for d in /lib/modules/$(uname -r)/vendor /lib/modules/*/vendor; do
+		if [ -e "$d/bt_drv.ko" ]; then
+			V=$d
+			break
+		fi
+	done
+	if [ -z "$V" ]; then
+		eerror "bt_drv.ko not found (copy it from the stock vendor partition)"
+		return 1
+	fi
+	grep -q '^bt_drv ' /proc/modules || insmod "$V/bt_drv.ko" || return 1
+	# hci_vhci may be built as a module
+	[ -e /dev/vhci ] || modprobe hci_vhci 2>/dev/null
+	return 0
+}

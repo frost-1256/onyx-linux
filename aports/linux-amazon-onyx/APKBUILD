@@ -4,7 +4,7 @@
 maintainer="shashwath <shashwath@users.noreply.github.com>"
 pkgname=linux-amazon-onyx
 pkgver=4.14.87
-pkgrel=0
+pkgrel=1
 pkgdesc="Amazon Fire HD 8 (2020) downstream kernel (MediaTek MT8168)"
 arch="aarch64"
 _carch="arm64"
@@ -185,7 +185,7 @@ package() {
 
 sha512sums="
 8cb7e01ba94ed995401b8050ba9657d906fe51639ca0bc01911c3cd37f98caf28247f606bcaae18284b1a7b6118ba84a821041d7cf8edd6a72c71f515f09027f  linux-amazon-onyx-ee3fff0040a451e8a6e3af1d2ef07952824f3b56.tar.gz
-8eddc6f702ffb86b2fd47416aa0e4f0096c6623132cc61a711e281c360b8577455bb393df648f5efedf19c69a5893cdea7db8e6f89d891f40f58d73fa67e7d3f  config-amazon-onyx.aarch64
+0bc04b3c10e31759218da3eaeed68716c5497bb790ba978082c354c90817f1374f7d301d88a9f6bdc6485f32b46e1649af98c0e5d7f05e80ae2aac5733c2c2ca  config-amazon-onyx.aarch64
 27827877040007fc1c4c719f7e2e19e5c272d44972415cfc53feba0313d87e4074f8204bdb13cbc5fe21ea61bf595314b68f10c081e7b7bac3c888b60f008acf  linux4.17-gcc10-extern_YYLOC_global_declaration.patch
 70e47bd9b9cf7bec530d32b1810e71a9fd6a2e47de567728af0e4a342b118538c6586eda56ccda010d88bca62274148ba0fc07c82ab4df14add5fa09b47c3a76  0002-pmos-dsi-debug.patch
 "

@@ -57,8 +57,11 @@ start() {
 	# the background and boots are never held up by it.
 	ebegin "Starting the connectivity MCU init (background)"
 	(
+		rm -f /run/mtk-connsys-ready
 		WMTBOOT_SKIP_CLEANUP=1 timeout 180 wmtboot init 0x23
 		sleep 2
+		# WMT/STP is up: mtk-bt (stpbt-bridge -w) may power BT on now.
+		touch /run/mtk-connsys-ready
 		timeout 60 wmtboot on
 		i=0
 		while [ $i -lt 60 ] && [ ! -e /sys/class/net/wlan0 ]; do
@@ -77,5 +80,6 @@ start() {
 stop() {
 	ebegin "Powering off the Wi-Fi core"
 	[ -e /dev/wmtWifi ] && printf 0 > /dev/wmtWifi
+	rm -f /run/mtk-connsys-ready
 	eend 0
 }

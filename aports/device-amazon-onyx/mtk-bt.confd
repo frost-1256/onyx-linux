@@ -1,0 +1,5 @@
+# Extra stpbt-bridge options.
+# -a XX:XX:XX:XX:XX:XX  force the BD address (default: /proc/idme/bt_mac_addr,
+#                       or the controller's eFUSE address if that is missing)
+# -v                    hex-dump HCI traffic to /var/log/mtk-bt.log
+#STPBT_BRIDGE_ARGS=""

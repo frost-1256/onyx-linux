@@ -3,13 +3,14 @@ maintainer="shashwath <shashwath@users.noreply.github.com>"
 pkgname=device-amazon-onyx
 pkgdesc="Amazon Fire HD 8 (2020)"
 pkgver=0
-pkgrel=0
+pkgrel=1
 url="https://postmarketos.org"
 license="MIT"
 arch="aarch64"
 options="!check !archcheck"
 depends="
 	android-tools-mkbootimg
+	bluez
 	linux-amazon-onyx
 	postmarketos-base
 "
@@ -21,6 +22,9 @@ source="
 	bwrap-shim
 	00-mtk-wifi.conf
 	wmtboot.c
+	stpbt-bridge.c
+	mtk-bt.initd
+	mtk-bt.confd
 "
 
 build() {
@@ -28,6 +32,8 @@ build() {
 	# wmt_loader/wmt_launcher replacement; static so it runs before any
 	# dynamic loader setup is complete.
 	$CC -static -O2 -Wall -o "$srcdir/wmtboot" "$srcdir/wmtboot.c"
+	# /dev/stpbt (bt_drv) <-> /dev/vhci bridge so BlueZ sees the BT core
+	$CC -static -O2 -Wall -o "$srcdir/stpbt-bridge" "$srcdir/stpbt-bridge.c" -lpthread
 }
 
 package() {
@@ -37,17 +43,25 @@ package() {
 	# glycin image loader shim: no openat2() on this kernel, bwrap cannot work
 	install -Dm755 "$srcdir/bwrap-shim" "$pkgdir/usr/local/bin/bwrap"
 	install -Dm755 "$srcdir/wmtboot" "$pkgdir/usr/bin/wmtboot"
+	install -Dm755 "$srcdir/stpbt-bridge" "$pkgdir/usr/bin/stpbt-bridge"
+	install -Dm755 "$srcdir/mtk-bt.initd" "$pkgdir/etc/init.d/mtk-bt"
+	install -Dm644 "$srcdir/mtk-bt.confd" "$pkgdir/etc/conf.d/mtk-bt"
 	install -Dm644 "$srcdir/00-mtk-wifi.conf" "$pkgdir/etc/NetworkManager/conf.d/00-mtk-wifi.conf"
 	mkdir -p "$pkgdir/etc/runlevels/default"
 	ln -sf /etc/init.d/mtk-wifi "$pkgdir/etc/runlevels/default/mtk-wifi"
 	ln -sf /etc/init.d/paranoid-net "$pkgdir/etc/runlevels/default/paranoid-net"
+	ln -sf /etc/init.d/mtk-bt "$pkgdir/etc/runlevels/default/mtk-bt"
+	ln -sf /etc/init.d/bluetooth "$pkgdir/etc/runlevels/default/bluetooth"
 }
 
 sha512sums="
 ec03deb25ad2d7252bebbdd46bc4044a701304b8bebe91060b9e727b58df02475375876dc044140e721108d4a563c3dcb17f4d5a6c7c3e302c81bfe2d60bb14c  deviceinfo
-d7eb86c936753a17842801c3371188acd9f567ef1bee8354ce86c7497dc36f4d68f323856a446e28002ee2cfef79a76b05bae8b2bcd2a2cd9c3193a732b321b8  mtk-wifi.initd
+3bee002d58375f427c9e492a685de84416b9a332b722dfb1873adc87ad18e068a188acf859f94017143e7c86ba96cb9ce8fc01c6114ada56f0950a4fdc366a3e  mtk-wifi.initd
 73b34c415617b060b16ede99f28b51c8ee419fda9d8f310ab5c72ba3f466624331c60b362779f020e575542971775ef58ebc01cd6453248ebd926c86b74437ad  paranoid-net.initd
 f6956df706ce5e721c10e064f67595aed874a4e1321593267e5298b4a08e9ae07c3947cff666e21df0a012a7d190c84b59c2fea3f6650cd92cf254898916eade  bwrap-shim
 f813bfe9240f0b9834f1a7f8494fd65df8ca48d834ae86cf7573a567fe28a4e389fff5586ae150ae0ad15989a4d14f2aab88b9a1b04dfdba66dba2c5f430e6b5  00-mtk-wifi.conf
 d87dc68d6525a7a45b40e1291258231a5457a3241086e9442990352638048cde4ebc2508f571b84411f3b8655d77c7a99022c9932ca1f9025262c8cea0e75ac5  wmtboot.c
+d8e2f295c98d9f5afb92324415123d0348ec4aeb21b3dc2ec2d9c912a11e73c718212ac2629f6f082f739ecbf0a3113134f450485179d203a582414e86fc238a  stpbt-bridge.c
+e820ac517bb07189028a7817e9d37ed97472c9bd78ce37ca79c11a305337986c9fd1a51d01b4a8e2c024cf6f537f4d076d0ae45b66693c671870640439a8e028  mtk-bt.initd
+eda463f535c283c2a658bfd2f56b72098ff94adf1a8fc8da301530db07c4b646c0dc9b48da6d283ca7fce5aa11065e2051fc2736761d308c269d9248625e1acc  mtk-bt.confd
 "
