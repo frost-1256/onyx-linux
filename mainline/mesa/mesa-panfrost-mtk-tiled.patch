@@ -1,0 +1,78 @@
+--- a/src/gallium/drivers/panfrost/pan_resource.c
++++ b/src/gallium/drivers/panfrost/pan_resource.c
+@@ -1238,6 +1238,18 @@
+                                       rsrc->image.props.extent_px.height);
+    }
+ 
++   /* The caller addresses the memory of an MTK tiled resource itself, one tile
++    * per row (see adjust_mtk_tiled_props()). Bind it as the linear image it is
++    * laid out as: with the tiled modifier, panfrost_set_shader_images() would
++    * detile it first, which ends up here again, and the size of the picture
++    * would put most of the tiles out of the image's bounds.
++    */
++   if (drm_is_mtk_tiled(rsrc->modifier)) {
++      rsrc->modifier = DRM_FORMAT_MOD_LINEAR;
++      rsrc->base.width0 = rsrc->image.props.extent_px.width;
++      rsrc->base.height0 = rsrc->image.props.extent_px.height;
++   }
++
+    rsrc->base.next = NULL;
+    rsrc->base.format = new_format;
+    rsrc->image.props.format = new_format;
+@@ -1258,6 +1270,8 @@
+    rsrc->base.format = saved->base.format;
+    rsrc->image.props.format = saved->image.props.format;
+    rsrc->base.width0 = saved->base.width0;
++   rsrc->base.height0 = saved->base.height0;
++   rsrc->modifier = saved->modifier;
+    rsrc->image.props.extent_px.width = saved->image.props.extent_px.width;
+    rsrc->image.props.extent_px.height = saved->image.props.extent_px.height;
+ }
+--- a/src/gallium/drivers/panfrost/pan_cmdstream.c
++++ b/src/gallium/drivers/panfrost/pan_cmdstream.c
+@@ -4038,22 +4038,6 @@
+       }
+    }
+ 
+-   /* We're not supposed to create views with a format whose size doesn't match
+-    * the image format. */
+-   struct panfrost_resource y_src_save;
+-   struct panfrost_resource uv_src_save;
+-   struct panfrost_resource y_dst_save;
+-   struct panfrost_resource uv_dst_save;
+-
+-   panfrost_resource_change_format(pan_resource(y_src),
+-                                   PIPE_FORMAT_R8G8B8A8_UINT, &y_src_save);
+-   panfrost_resource_change_format(pan_resource(uv_src),
+-                                   PIPE_FORMAT_R8G8B8A8_UINT, &uv_src_save);
+-   panfrost_resource_change_format(pan_resource(y_dst),
+-                                   PIPE_FORMAT_R8G8B8A8_UINT, &y_dst_save);
+-   panfrost_resource_change_format(pan_resource(uv_dst),
+-                                   PIPE_FORMAT_R8G8B8A8_UINT, &uv_dst_save);
+-
+    struct panfrost_mtk_detile_info consts = {
+       .height = height,
+       /* The copy width is expressed for an R8_UNORM resource, but we
+@@ -4074,6 +4058,22 @@
+          DIV_ROUND_UP(uv_src->height0, 16);
+    }
+ 
++   /* We're not supposed to create views with a format whose size doesn't match
++    * the image format. */
++   struct panfrost_resource y_src_save;
++   struct panfrost_resource uv_src_save;
++   struct panfrost_resource y_dst_save;
++   struct panfrost_resource uv_dst_save;
++
++   panfrost_resource_change_format(pan_resource(y_src),
++                                   PIPE_FORMAT_R8G8B8A8_UINT, &y_src_save);
++   panfrost_resource_change_format(pan_resource(uv_src),
++                                   PIPE_FORMAT_R8G8B8A8_UINT, &uv_src_save);
++   panfrost_resource_change_format(pan_resource(y_dst),
++                                   PIPE_FORMAT_R8G8B8A8_UINT, &y_dst_save);
++   panfrost_resource_change_format(pan_resource(uv_dst),
++                                   PIPE_FORMAT_R8G8B8A8_UINT, &uv_dst_save);
++
+    image[0].resource = y_src;
+    image[0].format = PIPE_FORMAT_R8G8B8A8_UINT;
+    image[0].shader_access = image[0].access = PIPE_IMAGE_ACCESS_READ;

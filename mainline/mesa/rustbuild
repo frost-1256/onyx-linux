@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Cross-build the GTK4 video sink of gst-plugins-rs for the tablet: rustbuild <gst-plugins-rs source> <target dir>
+set -euo pipefail
+h=$(dirname "$(realpath "$0")"); S=$(realpath "$1"); T=$(realpath -m "$2"); R=$(realpath "$h/../root")
+[ -n "${RES:-}" ] || exec nix-shell "$h/shell.nix" --run "$(printf '%q ' "$0" "$@")"
+mkdir -p "$T"; cat > "$T/cc" <<X
+#!/bin/sh
+exec $CLANG/clang --target=aarch64-alpine-linux-musl --sysroot=$R -resource-dir=$RES --gcc-install-dir=$R/usr/lib/gcc/aarch64-alpine-linux-musl/15.2.0 -fuse-ld=lld -Wno-unused-command-line-argument "\$@"
+X
+chmod +x "$T/cc"; export PATH=$h/rust/bin:$PATH
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=$T/cc CC_aarch64_unknown_linux_musl=$T/cc
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=-crt-static -C link-self-contained=no"
+export PKG_CONFIG_ALLOW_CROSS=1 PKG_CONFIG_SYSROOT_DIR=$R PKG_CONFIG_LIBDIR=$R/usr/lib/pkgconfig:$R/usr/share/pkgconfig
+cd "$S"; cargo build --release --target aarch64-unknown-linux-musl --target-dir "$T" -p gst-plugin-gtk4 --no-default-features --features gtk_v4_20,dmabuf,waylandegl,x11egl,x11glx,v1_28
+ls -l "$T"/aarch64-unknown-linux-musl/release/libgstgtk4.so

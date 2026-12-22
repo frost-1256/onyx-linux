@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Cross-build the tablet's libgallium (panfrost and softpipe only) at the PC's own speed: build <mesa source> <build dir>
+# The Alpine ARM tree (../root) is the sysroot; the code generators come from Nix' Mesa of the same version.
+set -euo pipefail
+h=$(dirname "$(realpath "$0")"); S=$(realpath "$1"); B=$(realpath -m "$2"); R=$h/../root; R=$(realpath "$R")
+[ -n "${RES:-}" ] || exec nix-shell "$h/shell.nix" --run "$(printf '%q ' "$0" "$@")"
+v=$(cat "$S/VERSION"); t=$(basename "$(dirname "$(dirname "$(command -v mesa_clc)")")"); case $t in *-mesa-$v-*) ;; *) echo "generators are $t, the source is $v" >&2; exit 1;; esac
+mkdir -p "$B"
+f="'--target=aarch64-alpine-linux-musl', '--sysroot=$R', '-resource-dir=$RES', '--gcc-install-dir=$R/usr/lib/gcc/aarch64-alpine-linux-musl/15.2.0'"
+cat > "$B.ini" <<X
+[binaries]
+c = ['$CLANG/clang', $f]
+cpp = ['$CLANG/clang++', $f]
+c_ld = 'lld'
+cpp_ld = 'lld'
+ar = 'llvm-ar'
+strip = 'llvm-strip'
+pkg-config = 'pkg-config'
+[properties]
+sys_root = '$R'
+pkg_config_libdir = '$R/usr/lib/pkgconfig:$R/usr/share/pkgconfig'
+needs_exe_wrapper = true
+[built-in options]
+c_args = ['-O2', '-g1', '-fstack-protector-strong', '-Wno-unused-command-line-argument']
+cpp_args = ['-O2', '-g1', '-fstack-protector-strong', '-Wno-unused-command-line-argument']
+c_link_args = ['-Wl,-z,relro,-z,now', '-Wl,--as-needed']
+cpp_link_args = ['-Wl,-z,relro,-z,now', '-Wl,--as-needed']
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+X
+[ -f "$B/build.ninja" ] || meson setup "$B" "$S" --cross-file "$B.ini" --prefix=/usr --libdir=lib --buildtype=plain -Db_ndebug=true \
+	-Ddri-drivers-path=/usr/lib/xorg/modules/dri -Dgallium-drivers=panfrost,softpipe -Dvulkan-drivers= -Dplatforms=x11,wayland \
+	-Dllvm=disabled -Dmesa-clc=system -Dprecomp-compiler=system -Dgbm=enabled -Dglx=dri -Dopengl=true -Dgles1=enabled -Dgles2=enabled \
+	-Degl=enabled -Dxlib-lease=enabled -Dxmlconfig=enabled -Dexpat=enabled -Dshader-cache=enabled -Dzstd=enabled -Dgallium-extra-hud=true \
+	-Dgallium-va=disabled -Dallow-kcmp=enabled -Dvideo-codecs=all
+ninja -C "$B" "src/gallium/targets/dri/libgallium-$v.so"
+ls -l "$B/src/gallium/targets/dri/libgallium-$v.so"
