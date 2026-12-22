@@ -1,0 +1,37 @@
+From ad2dccf15c05a2ed2e4a6f5dbeaa6de2edeeb37d Mon Sep 17 00:00:00 2001
+From: onyx <onyx@localhost>
+Date: Tue, 22 Dec 2026 16:12:29 +0900
+Subject: [PATCH 43/67] 0007-ASoC-mt6357-of-match
+
+---
+ sound/soc/codecs/mt6357.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/sound/soc/codecs/mt6357.c b/sound/soc/codecs/mt6357.c
+index a08799f..f7ec6cc 100644
+--- a/sound/soc/codecs/mt6357.c
++++ b/sound/soc/codecs/mt6357.c
+@@ -1839,9 +1839,20 @@ static const struct platform_device_id mt6357_platform_ids[] = {
+ };
+ MODULE_DEVICE_TABLE(platform, mt6357_platform_ids);
+ 
++/*
++ * The MFD core gives the device the node with this compatible, if there is
++ * one, and its uevent is then an OF one: the platform alias does not load us.
++ */
++static const struct of_device_id mt6357_of_match[] = {
++	{ .compatible = "mediatek,mt6357-sound" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, mt6357_of_match);
++
+ static struct platform_driver mt6357_platform_driver = {
+ 	.driver = {
+ 		.name = "mt6357-sound",
++		.of_match_table = mt6357_of_match,
+ 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ 	},
+ 	.probe = mt6357_platform_driver_probe,
+-- 
+2.56.1
+

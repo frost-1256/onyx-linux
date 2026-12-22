@@ -1,0 +1,114 @@
+From 0373c3ec643f4791d99ad7d2bb90d526f62c477c Mon Sep 17 00:00:00 2001
+From: onyx <onyx@localhost>
+Date: Tue, 22 Dec 2026 16:12:27 +0900
+Subject: [PATCH 40/67] Finish the DSI line timing and MT6370 input current
+ changes on 7.4
+
+---
+ drivers/gpu/drm/mediatek/mtk_dsi.c    |  6 +++
+ drivers/power/supply/mt6370-charger.c | 72 +++++++++++++++++++++++++++
+ 2 files changed, 78 insertions(+)
+
+diff --git a/drivers/gpu/drm/mediatek/mtk_dsi.c b/drivers/gpu/drm/mediatek/mtk_dsi.c
+index 5e86b99..b8f488e 100644
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -1036,6 +1036,12 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
+ 	struct drm_device *drm = dsi->bridge.dev;
+ 	int ret;
+ 
++	dsi->onyx_kd_hsd = of_device_is_compatible(device->dev.of_node,
++						 "amazon,onyx-ili9881c-kd-hsd") &&
++			   device->lanes == 4 && device->format == MIPI_DSI_FMT_RGB888 &&
++			   (device->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS) &&
++			   !(device->mode_flags & (MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
++						   MIPI_DSI_MODE_VIDEO_BURST));
+ 	dsi->lanes = device->lanes;
+ 	dsi->format = device->format;
+ 	dsi->mode_flags = device->mode_flags;
+diff --git a/drivers/power/supply/mt6370-charger.c b/drivers/power/supply/mt6370-charger.c
+index f4b115c..0a9f570 100644
+--- a/drivers/power/supply/mt6370-charger.c
++++ b/drivers/power/supply/mt6370-charger.c
+@@ -820,6 +820,78 @@ static int mt6370_chg_init_psy(struct mt6370_priv *priv)
+ 	return PTR_ERR_OR_ZERO(priv->psy);
+ }
+ 
++static int mt6370_chg_select_aicr(int attach, int usb_type, int typec_ua)
++{
++	int aicr = MT6370_AICR_DEFAULT_UA;
++
++	if (attach == MT6370_ATTACH_STAT_DETACH)
++		return aicr;
++
++	if (usb_type == POWER_SUPPLY_USB_TYPE_DCP ||
++	    usb_type == POWER_SUPPLY_USB_TYPE_CDP)
++		aicr = MT6370_AICR_MAX_UA;
++
++	return min(max(aicr, typec_ua), MT6370_AICR_MAX_UA);
++}
++
++static void mt6370_chg_aicr_work_func(struct work_struct *work)
++{
++	struct mt6370_priv *priv = container_of(work, struct mt6370_priv,
++						aicr_work);
++	int aicr, ret;
++
++	mutex_lock(&priv->attach_lock);
++	aicr = mt6370_chg_select_aicr(priv->attach, priv->psy_usb_type,
++				      READ_ONCE(priv->typec_ua));
++	mutex_unlock(&priv->attach_lock);
++
++	ret = mt6370_chg_field_set(priv, F_IAICR, aicr);
++	if (ret)
++		dev_err(priv->dev, "Failed to set the input current limit\n");
++	else
++		dev_dbg(priv->dev, "Input current limit %d uA\n", aicr);
++}
++
++/*
++ * The TCPC of the same MT6370 registers a power supply (tcpm) with the current
++ * that the Type-C source offers (Rp) or the PD contract. It is looked up here
++ * instead of through "power-supplies", which would defer the charger until the
++ * Type-C driver loads, and recovery has no Type-C driver.
++ */
++static int mt6370_chg_psy_notifier(struct notifier_block *nb,
++				   unsigned long event, void *data)
++{
++	struct mt6370_priv *priv = container_of(nb, struct mt6370_priv, psy_nb);
++	struct power_supply *psy = data;
++	union power_supply_propval online, current_max;
++
++	if (event != PSY_EVENT_PROP_CHANGED || !priv->tcpc_node ||
++	    dev_fwnode(&psy->dev) != priv->tcpc_node)
++		return NOTIFY_DONE;
++
++	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &online) ||
++	    power_supply_get_property(psy, POWER_SUPPLY_PROP_CURRENT_MAX,
++				      &current_max))
++		return NOTIFY_DONE;
++
++	WRITE_ONCE(priv->typec_ua, online.intval ? current_max.intval : 0);
++	queue_work(priv->wq, &priv->aicr_work);
++
++	return NOTIFY_OK;
++}
++
++static void mt6370_chg_unregister_psy_notifier(void *data)
++{
++	struct mt6370_priv *priv = data;
++
++	power_supply_unreg_notifier(&priv->psy_nb);
++}
++
++static void mt6370_chg_put_tcpc_node(void *data)
++{
++	fwnode_handle_put(data);
++}
++
+ static irqreturn_t mt6370_attach_i_handler(int irq, void *data)
+ {
+ 	struct mt6370_priv *priv = data;
+-- 
+2.56.1
+

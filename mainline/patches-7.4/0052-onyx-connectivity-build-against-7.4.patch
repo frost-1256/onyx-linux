@@ -1,0 +1,295 @@
+From a3dba4f11a57e37dcad29d92ba98947e54916e47 Mon Sep 17 00:00:00 2001
+From: onyx <onyx@localhost>
+Date: Tue, 22 Dec 2026 16:26:56 +0900
+Subject: [PATCH 53/67] onyx: connectivity: build against 7.4
+
+---
+ .../compat/linux/of_gpio.h                    | 30 ++++++++++
+ .../onyx-compat/onyx_618_compat.h             | 21 +++++++
+ .../core/gen4m/os/linux/gen4m_618_ops.inc     | 60 ++++++++++++++++---
+ .../wlan/core/gen4m/os/linux/gl_cfg80211.c    |  4 +-
+ .../wlan/core/gen4m/os/linux/gl_init.c        |  6 +-
+ .../wlan/core/gen4m/os/linux/gl_p2p.c         |  4 +-
+ .../core/gen4m/os/linux/gl_p2p_cfg80211.c     |  4 +-
+ .../core/gen4m/os/linux/include/gl_cfg80211.h | 10 ++++
+ 8 files changed, 123 insertions(+), 16 deletions(-)
+ create mode 100644 onyx/mtk_connectivity_module/compat/linux/of_gpio.h
+
+diff --git a/onyx/mtk_connectivity_module/compat/linux/of_gpio.h b/onyx/mtk_connectivity_module/compat/linux/of_gpio.h
+new file mode 100644
+index 0000000..8b21687
+--- /dev/null
++++ b/onyx/mtk_connectivity_module/compat/linux/of_gpio.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * onyx: <linux/of_gpio.h> was removed from the kernel. The drivers look up
++ * optional GPIOs of other boards with it (antenna switches, an external
++ * combo chip), which onyx's DT does not have.
++ */
++#ifndef ONYX_COMPAT_OF_GPIO_H
++#define ONYX_COMPAT_OF_GPIO_H
++#if __has_include_next(<linux/of_gpio.h>)
++#include_next <linux/of_gpio.h>
++#else
++#include <linux/gpio.h>
++#include <linux/of.h>
++
++static inline int of_get_named_gpio(const struct device_node *np,
++				    const char *list_name, int index)
++{
++	if (np && of_property_present(np, list_name)) {
++		pr_warn("%pOF: %s is not supported\n", np, list_name);
++		return -EOPNOTSUPP;
++	}
++	return -ENOENT;
++}
++
++static inline int of_get_gpio(const struct device_node *np, int index)
++{
++	return of_get_named_gpio(np, "gpios", index);
++}
++#endif
++#endif
+diff --git a/onyx/mtk_connectivity_module/onyx-compat/onyx_618_compat.h b/onyx/mtk_connectivity_module/onyx-compat/onyx_618_compat.h
+index 5335b42..8f4692e 100644
+--- a/onyx/mtk_connectivity_module/onyx-compat/onyx_618_compat.h
++++ b/onyx/mtk_connectivity_module/onyx-compat/onyx_618_compat.h
+@@ -53,4 +53,25 @@ static inline void do_gettimeofday(struct __kernel_old_timeval *tv)
+ 	tv->tv_usec = now.tv_nsec / NSEC_PER_USEC;
+ }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
++#include <linux/hex.h>
++#include <linux/string.h>
++#include <linux/alarmtimer.h>
++
++/* strncpy() was removed: the same, including the zero padding. */
++static inline char *onyx_strncpy(char *dest, const char *src, size_t count)
++{
++	size_t len = strnlen(src, count);
++
++	memcpy(dest, src, len);
++	memset(dest + len, 0, count - len);
++	return dest;
++}
++#define strncpy(dest, src, count) onyx_strncpy(dest, src, count)
++
++/* All callers use seconds: the alarm cannot have expired already. */
++#define alarm_start_relative(alarm, start) \
++	((void)alarm_start_timer(alarm, start, true))
++#endif
++
+ #endif
+diff --git a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gen4m_618_ops.inc b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gen4m_618_ops.inc
+index 6b2e057..19e27bc 100644
+--- a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gen4m_618_ops.inc
++++ b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gen4m_618_ops.inc
+@@ -4,27 +4,48 @@
+  * own functions keep their prototypes; these wrappers adapt them. onyx is
+  * not an MLO device: link ids and radio indices are ignored.
+  */
++#if KERNEL_VERSION(7, 0, 0) <= LINUX_VERSION_CODE
++/*
++ * The key type replaced "pairwise"; the control IGTK is new, and neither the
++ * firmware nor this driver knows it.
++ */
++#define ONYX_KEY_TYPE enum nl80211_key_type
++#define ONYX_KEY_PAIRWISE(type) ((type) == NL80211_KEYTYPE_PAIRWISE)
++#define ONYX_KEY_UNSUPPORTED(type) ((type) == NL80211_KEYTYPE_CIGTK)
++#else
++#define ONYX_KEY_TYPE bool
++#define ONYX_KEY_PAIRWISE(type) (type)
++#define ONYX_KEY_UNSUPPORTED(type) false
++#endif
++
+ static int onyx_cfg_add_key(struct wiphy *wiphy, struct wireless_dev *wdev,
+-	int link_id, u8 key_index, bool pairwise, const u8 *mac_addr,
++	int link_id, u8 key_index, ONYX_KEY_TYPE type, const u8 *mac_addr,
+ 	struct key_params *params)
+ {
+-	return mtk_cfg_add_key(wiphy, wdev->netdev, key_index, pairwise,
+-			       mac_addr, params);
++	if (ONYX_KEY_UNSUPPORTED(type))
++		return -EOPNOTSUPP;
++	return mtk_cfg_add_key(wiphy, wdev->netdev, key_index,
++			       ONYX_KEY_PAIRWISE(type), mac_addr, params);
+ }
+ 
+ static int onyx_cfg_get_key(struct wiphy *wiphy, struct wireless_dev *wdev,
+-	int link_id, u8 key_index, bool pairwise, const u8 *mac_addr,
++	int link_id, u8 key_index, ONYX_KEY_TYPE type, const u8 *mac_addr,
+ 	void *cookie, void (*callback)(void *cookie, struct key_params *))
+ {
+-	return mtk_cfg_get_key(wiphy, wdev->netdev, key_index, pairwise,
+-			       mac_addr, cookie, callback);
++	if (ONYX_KEY_UNSUPPORTED(type))
++		return -EOPNOTSUPP;
++	return mtk_cfg_get_key(wiphy, wdev->netdev, key_index,
++			       ONYX_KEY_PAIRWISE(type), mac_addr, cookie,
++			       callback);
+ }
+ 
+ static int onyx_cfg_del_key(struct wiphy *wiphy, struct wireless_dev *wdev,
+-	int link_id, u8 key_index, bool pairwise, const u8 *mac_addr)
++	int link_id, u8 key_index, ONYX_KEY_TYPE type, const u8 *mac_addr)
+ {
+-	return mtk_cfg_del_key(wiphy, wdev->netdev, key_index, pairwise,
+-			       mac_addr);
++	if (ONYX_KEY_UNSUPPORTED(type))
++		return -EOPNOTSUPP;
++	return mtk_cfg_del_key(wiphy, wdev->netdev, key_index,
++			       ONYX_KEY_PAIRWISE(type), mac_addr);
+ }
+ 
+ static int onyx_cfg_set_default_mgmt_key(struct wiphy *wiphy,
+@@ -79,6 +100,20 @@ static int onyx_cfg_del_station(struct wiphy *wiphy,
+ 	return mtk_cfg_del_station(wiphy, wdev->netdev, params);
+ }
+ 
++#if KERNEL_VERSION(7, 0, 0) <= LINUX_VERSION_CODE
++static int onyx_cfg_remain_on_channel(struct wiphy *wiphy,
++	struct wireless_dev *wdev, struct ieee80211_channel *chan,
++	unsigned int duration, u64 cookie, const u8 *rx_addr)
++{
++	return mtk_cfg_remain_on_channel(wiphy, wdev, chan, duration, &cookie);
++}
++
++static int onyx_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
++	struct cfg80211_mgmt_tx_params *params, u64 cookie)
++{
++	return mtk_cfg_mgmt_tx(wiphy, wdev, params, &cookie);
++}
++#else
+ static int onyx_cfg_remain_on_channel(struct wiphy *wiphy,
+ 	struct wireless_dev *wdev, struct ieee80211_channel *chan,
+ 	unsigned int duration, u64 *cookie, const u8 *rx_addr)
+@@ -86,6 +121,13 @@ static int onyx_cfg_remain_on_channel(struct wiphy *wiphy,
+ 	return mtk_cfg_remain_on_channel(wiphy, wdev, chan, duration, cookie);
+ }
+ 
++static int onyx_cfg_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
++	struct cfg80211_mgmt_tx_params *params, u64 *cookie)
++{
++	return mtk_cfg_mgmt_tx(wiphy, wdev, params, cookie);
++}
++#endif
++
+ #if (CFG_SUPPORT_DFS_MASTER == 1)
+ static int onyx_cfg_start_radar_detection(struct wiphy *wiphy,
+ 	struct net_device *dev, struct cfg80211_chan_def *chandef,
+diff --git a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_cfg80211.c b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_cfg80211.c
+index 789161a..c368c52 100644
+--- a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_cfg80211.c
++++ b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_cfg80211.c
+@@ -2592,7 +2592,7 @@ int mtk_cfg80211_remain_on_channel(struct wiphy *wiphy,
+ 		if (!IS_BSS_INDEX_VALID(ucBssIndex))
+ 			return -EINVAL;
+ 
+-		*cookie = prGlueInfo->u8Cookie++;
++		ONYX_ASSIGN_COOKIE(cookie, prGlueInfo->u8Cookie);
+ 
+ 		prMsgChnlReq = cnmMemAlloc(prGlueInfo->prAdapter,
+ 			   RAM_TYPE_MSG, sizeof(struct MSG_REMAIN_ON_CHANNEL));
+@@ -2720,7 +2720,7 @@ int _mtk_cfg80211_mgmt_tx(struct wiphy *wiphy,
+ 		WIPHY_PRIV(wiphy, prGlueInfo);
+ 		ASSERT(prGlueInfo);
+ 
+-		*cookie = prGlueInfo->u8Cookie++;
++		ONYX_ASSIGN_COOKIE(cookie, prGlueInfo->u8Cookie);
+ 
+ 		prMsgTxReq = cnmMemAlloc(prGlueInfo->prAdapter,
+ 				RAM_TYPE_MSG,
+diff --git a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_init.c b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_init.c
+index 751ac3f..bf4e279 100644
+--- a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_init.c
++++ b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_init.c
+@@ -756,7 +756,7 @@ static struct cfg80211_ops mtk_cfg_ops = {
+ 	/* Action Frame TX/RX */
+ 	.remain_on_channel = onyx_cfg_remain_on_channel,
+ 	.cancel_remain_on_channel = mtk_cfg_cancel_remain_on_channel,
+-	.mgmt_tx = mtk_cfg_mgmt_tx,
++	.mgmt_tx = onyx_cfg_mgmt_tx,
+ 	/* .mgmt_tx_cancel_wait        = mtk_cfg80211_mgmt_tx_cancel_wait, */
+ #if KERNEL_VERSION(5, 8, 0) > CFG80211_VERSION_CODE
+ 	.mgmt_frame_register = mtk_cfg_mgmt_frame_register,
+@@ -2923,7 +2923,9 @@ static const struct net_device_ops wlan_netdev_ops = {
+ 	.ndo_stop = wlanStop,
+ 	.ndo_set_rx_mode = wlanSetMulticastList,
+ 	.ndo_get_stats = wlanGetStats,
+-	.ndo_do_ioctl = wlanDoIOCTL,
++#if KERNEL_VERSION(7, 0, 0) > LINUX_VERSION_CODE
++	.ndo_do_ioctl = wlanDoIOCTL,	/* not called since 5.15 */
++#endif
+ 	.ndo_start_xmit = wlanHardStartXmit,
+ 	.ndo_init = wlanInit,
+ 	.ndo_uninit = wlanUninit,
+diff --git a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_p2p.c b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_p2p.c
+index a83d22b..a59d3d8 100644
+--- a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_p2p.c
++++ b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_p2p.c
+@@ -516,7 +516,7 @@ static netdev_tx_t p2pHardStartXmit(IN struct sk_buff *prSkb,
+ 
+ static int p2pSetMACAddress(IN struct net_device *prDev, void *addr);
+ 
+-static int p2pDoIOCTL(struct net_device *prDev,
++static int __maybe_unused p2pDoIOCTL(struct net_device *prDev,
+ 		struct ifreq *prIFReq,
+ 		int i4Cmd);
+ 
+@@ -590,7 +590,9 @@ const struct net_device_ops p2p_netdev_ops = {
+ 	.ndo_set_mac_address = p2pSetMACAddress,
+ 	.ndo_set_rx_mode = p2pSetMulticastList,
+ 	.ndo_get_stats = p2pGetStats,
++#if KERNEL_VERSION(7, 0, 0) > LINUX_VERSION_CODE
+ 	.ndo_do_ioctl = p2pDoIOCTL,
++#endif
+ 	.ndo_start_xmit = p2pHardStartXmit,
+ 	/* .ndo_select_queue       = p2pSelectQueue, */
+ 	.ndo_select_queue = wlanSelectQueue,
+diff --git a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_p2p_cfg80211.c b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_p2p_cfg80211.c
+index f705585..d9c18ed 100644
+--- a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_p2p_cfg80211.c
++++ b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_p2p_cfg80211.c
+@@ -2364,7 +2364,7 @@ int mtk_p2p_cfg80211_remain_on_channel(struct wiphy *wiphy,
+ 
+ 		prGlueP2pDevInfo = prGlueInfo->prP2PDevInfo;
+ 
+-		*cookie = prGlueP2pDevInfo->u8Cookie++;
++		ONYX_ASSIGN_COOKIE(cookie, prGlueP2pDevInfo->u8Cookie);
+ 
+ 		prMsgChnlReq = cnmMemAlloc(prGlueInfo->prAdapter,
+ 			RAM_TYPE_MSG, sizeof(struct MSG_P2P_CHNL_REQUEST));
+@@ -2500,7 +2500,7 @@ int _mtk_p2p_cfg80211_mgmt_tx(struct wiphy *wiphy,
+ 			}
+ 		}
+ 
+-		*cookie = prGlueInfo->prP2PDevInfo->u8Cookie++;
++		ONYX_ASSIGN_COOKIE(cookie, prGlueInfo->prP2PDevInfo->u8Cookie);
+ 
+ 		prMsgTxReq = cnmMemAlloc(prGlueInfo->prAdapter,
+ 				RAM_TYPE_MSG,
+diff --git a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/include/gl_cfg80211.h b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/include/gl_cfg80211.h
+index e3f911f..2ccefbf 100644
+--- a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/include/gl_cfg80211.h
++++ b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/include/gl_cfg80211.h
+@@ -79,6 +79,16 @@
+ 
+ #include "gl_os.h"
+ 
++/*
++ * onyx: since 7.x cfg80211 assigns the cookies of remain_on_channel and
++ * mgmt_tx itself and passes them in; before, the driver returned its own.
++ */
++#if KERNEL_VERSION(7, 0, 0) <= LINUX_VERSION_CODE
++#define ONYX_ASSIGN_COOKIE(cookie, counter) do { } while (0)
++#else
++#define ONYX_ASSIGN_COOKIE(cookie, counter) (*(cookie) = (counter)++)
++#endif
++
+ /*******************************************************************************
+  *                              C O N S T A N T S
+  *******************************************************************************
+-- 
+2.56.1
+

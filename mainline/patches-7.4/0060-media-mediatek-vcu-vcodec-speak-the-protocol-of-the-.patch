@@ -1,0 +1,2658 @@
+From c3b1c8c1ac9d55851a31b13ab4aed9e8aed93346 Mon Sep 17 00:00:00 2001
+From: onyx <onyx@localhost>
+Date: Tue, 22 Dec 2026 17:35:37 +0900
+Subject: [PATCH 61/67] media: mediatek: vcu, vcodec: speak the protocol of the
+ Linux daemon
+
+MediaTek ships the codec daemon (vpud) for Linux with its Genio boards. It
+covers the MT8168 as well but talks a different protocol than Android's:
+messages carry 64 bit addresses, buffers are mapped by their device address
+after VCU_SET_MMAP_TYPE, and the format list is fixed.
+
+ - Follow that protocol in mtk_vcu and in the codec drivers' VCU parts.
+   GCE, the physically contiguous allocator and the compat ioctls go away.
+ - A positive answer to a decode request asks for another frame buffer for
+   the same bitstream (VP9 superframes).
+ - Report the minimum number of bitstream buffers, or GStreamer waits
+   forever for a buffer that the decoder keeps.
+
+H.264, HEVC, VP8 and VP9 decode bit-exactly, MPEG-2 and MPEG-4 with a PSNR
+of 67 dB and 54 dB or better.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../vcodec/common/mtk_vcodec_fw_vcu.c         |   2 +-
+ .../vcodec/decoder/mtk_vcodec_dec_stateful.c  | 112 +--
+ .../vcodec/decoder/vdec/vdec_vcu_if.c         | 545 ++------------
+ .../mediatek/vcodec/decoder/vdec_drv_if.h     |   3 -
+ .../vcodec/encoder/venc/venc_vcu_if.c         | 235 +++---
+ drivers/media/platform/mediatek/vcu/Kconfig   |   6 +-
+ drivers/media/platform/mediatek/vcu/mtk_vcu.c | 689 +++---------------
+ drivers/media/platform/mediatek/vcu/mtk_vcu.h |  67 +-
+ 8 files changed, 384 insertions(+), 1275 deletions(-)
+
+diff --git a/drivers/media/platform/mediatek/vcodec/common/mtk_vcodec_fw_vcu.c b/drivers/media/platform/mediatek/vcodec/common/mtk_vcodec_fw_vcu.c
+index fd9fe14..9b3ee26 100644
+--- a/drivers/media/platform/mediatek/vcodec/common/mtk_vcodec_fw_vcu.c
++++ b/drivers/media/platform/mediatek/vcodec/common/mtk_vcodec_fw_vcu.c
+@@ -17,7 +17,7 @@
+ 
+ static int mtk_vcodec_vcu_load_firmware(struct mtk_vcodec_fw *fw)
+ {
+-	/* The daemon "loads" itself: Android starts it. */
++	/* The daemon "loads" itself: the system starts it. */
+ 	if (!mtk_vcu_running(fw->pdev)) {
+ 		dev_err(&fw->pdev->dev, "the codec daemon (vpud) is not running\n");
+ 		return -EAGAIN;
+diff --git a/drivers/media/platform/mediatek/vcodec/decoder/mtk_vcodec_dec_stateful.c b/drivers/media/platform/mediatek/vcodec/decoder/mtk_vcodec_dec_stateful.c
+index cd2a0c0..418df23 100644
+--- a/drivers/media/platform/mediatek/vcodec/decoder/mtk_vcodec_dec_stateful.c
++++ b/drivers/media/platform/mediatek/vcodec/decoder/mtk_vcodec_dec_stateful.c
+@@ -365,7 +365,7 @@ static void mtk_vdec_worker(struct work_struct *work)
+ 
+ 	ret = vdec_if_decode(ctx, &buf, pfb, &res_chg);
+ 
+-	if (ret) {
++	if (ret < 0) {
+ 		mtk_v4l2_vdec_err(ctx,
+ 				  "[%d] decode src[%d] sz=0x%zx pts=%llu dst[%d] ret=%d res_chg=%d",
+ 				  ctx->id, src_buf->vb2_buf.index, buf.size,
+@@ -377,10 +377,11 @@ static void mtk_vdec_worker(struct work_struct *work)
+ 			mutex_unlock(&ctx->lock);
+ 		}
+ 		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_ERROR);
+-	} else if (!res_chg) {
++	} else if (!ret && !res_chg) {
+ 		/*
+ 		 * we only return src buffer with VB2_BUF_STATE_DONE
+-		 * when decode success without resolution change
++		 * when decode success without resolution change, and when
++		 * it holds no other frame (ret > 0, a VP9 superframe)
+ 		 */
+ 		src_buf = v4l2_m2m_src_buf_remove(ctx->m2m_ctx);
+ 		v4l2_m2m_buf_done(src_buf, VB2_BUF_STATE_DONE);
+@@ -557,6 +558,14 @@ static int mtk_vcodec_dec_ctrls_setup(struct mtk_vcodec_dec_ctx *ctx)
+ 	ctrl = v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mtk_vcodec_dec_ctrl_ops,
+ 				 V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, 0, 32, 1, 1);
+ 	ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE;
++	/*
++	 * The decoder keeps the first buffer, the stream header, until the
++	 * capture queue is set up. An application that queued the header and
++	 * the first frame in its only two buffers would wait for one of them
++	 * forever.
++	 */
++	v4l2_ctrl_new_std(&ctx->ctrl_hdl, &mtk_vcodec_dec_ctrl_ops,
++			  V4L2_CID_MIN_BUFFERS_FOR_OUTPUT, 1, 32, 1, 4);
+ 	v4l2_ctrl_new_std_menu(&ctx->ctrl_hdl, &mtk_vcodec_dec_ctrl_ops,
+ 			       V4L2_CID_MPEG_VIDEO_VP9_PROFILE,
+ 			       V4L2_MPEG_VIDEO_VP9_PROFILE_0, 0,
+@@ -622,14 +631,10 @@ const struct mtk_vcodec_dec_pdata mtk_vdec_8173_pdata = {
+ };
+ 
+ /*
+- * MT8167/MT8168/MT8365: the decoder's firmware is the VCU daemon, and only
+- * the daemon knows the formats it decodes and writes (vdec_vcu_if.c). Until
+- * the first instance asks it, the table holds the usual defaults: a coded
+- * format first, a frame format second (default_out_fmt, default_cap_fmt).
++ * MT8167/MT8168/MT8365: the decoder's firmware is the VCU daemon
++ * (vdec_vcu_if.c), which decodes these formats.
+  */
+-#define MTK_VCU_MAX_FORMATS	32
+-
+-static struct mtk_video_fmt mtk_vcu_video_formats[MTK_VCU_MAX_FORMATS] = {
++static const struct mtk_video_fmt mtk_vcu_video_formats[] = {
+ 	{
+ 		.fourcc = V4L2_PIX_FMT_H264,
+ 		.type = MTK_FMT_DEC,
+@@ -643,49 +648,60 @@ static struct mtk_video_fmt mtk_vcu_video_formats[MTK_VCU_MAX_FORMATS] = {
+ 		.type = MTK_FMT_FRAME,
+ 		.num_planes = 2,
+ 	},
++	{
++		.fourcc = V4L2_PIX_FMT_HEVC,
++		.type = MTK_FMT_DEC,
++		.num_planes = 1,
++		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
++		.frmsize = { MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
++			     MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 },
++	},
++	{
++		.fourcc = V4L2_PIX_FMT_VP8,
++		.type = MTK_FMT_DEC,
++		.num_planes = 1,
++		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
++		.frmsize = { MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
++			     MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 },
++	},
++	{
++		.fourcc = V4L2_PIX_FMT_VP9,
++		.type = MTK_FMT_DEC,
++		.num_planes = 1,
++		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
++		.frmsize = { MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
++			     MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 },
++	},
++	{
++		.fourcc = V4L2_PIX_FMT_MPEG1,
++		.type = MTK_FMT_DEC,
++		.num_planes = 1,
++		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
++		.frmsize = { MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
++			     MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 },
++	},
++	{
++		.fourcc = V4L2_PIX_FMT_MPEG2,
++		.type = MTK_FMT_DEC,
++		.num_planes = 1,
++		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
++		.frmsize = { MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
++			     MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 },
++	},
++	{
++		.fourcc = V4L2_PIX_FMT_MPEG4,
++		.type = MTK_FMT_DEC,
++		.num_planes = 1,
++		.flags = V4L2_FMT_FLAG_DYN_RESOLUTION,
++		.frmsize = { MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
++			     MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 },
++	},
+ };
+ 
+-static unsigned int mtk_vcu_num_formats = 2;
+-static DEFINE_MUTEX(mtk_vcu_formats_lock);
+-static bool mtk_vcu_formats_known;
++static const unsigned int mtk_vcu_num_formats = ARRAY_SIZE(mtk_vcu_video_formats);
+ 
+ static void mtk_init_vdec_vcu_params(struct mtk_vcodec_dec_ctx *ctx)
+ {
+-	struct mtk_video_fmt *fmts;
+-	int n, i, out = -1, cap = -1, k = 2;
+-
+-	mutex_lock(&mtk_vcu_formats_lock);
+-	if (mtk_vcu_formats_known)
+-		goto unlock;
+-
+-	fmts = kcalloc(MTK_VCU_MAX_FORMATS, sizeof(*fmts), GFP_KERNEL);
+-	if (!fmts)
+-		goto unlock;
+-	n = vdec_vcu_query_formats(ctx, fmts, MTK_VCU_MAX_FORMATS);
+-	for (i = 0; i < n; i++) {
+-		if (fmts[i].type == MTK_FMT_DEC &&
+-		    (out < 0 || (fmts[i].fourcc == V4L2_PIX_FMT_H264 &&
+-				 fmts[out].fourcc != V4L2_PIX_FMT_H264)))
+-			out = i;
+-		if (fmts[i].type == MTK_FMT_FRAME && cap < 0)
+-			cap = i;
+-	}
+-	if (out < 0 || cap < 0) {
+-		mtk_v4l2_vdec_err(ctx, "no formats from the codec daemon (%d)", n);
+-		goto free;
+-	}
+-
+-	mtk_vcu_video_formats[0] = fmts[out];
+-	mtk_vcu_video_formats[1] = fmts[cap];
+-	for (i = 0; i < n; i++)
+-		if (i != out && i != cap)
+-			mtk_vcu_video_formats[k++] = fmts[i];
+-	mtk_vcu_num_formats = k;
+-	mtk_vcu_formats_known = true;
+-free:
+-	kfree(fmts);
+-unlock:
+-	mutex_unlock(&mtk_vcu_formats_lock);
+ }
+ 
+ const struct mtk_vcodec_dec_pdata mtk_vdec_8365_pdata = {
+diff --git a/drivers/media/platform/mediatek/vcodec/decoder/vdec/vdec_vcu_if.c b/drivers/media/platform/mediatek/vcodec/decoder/vdec/vdec_vcu_if.c
+index 8bfda52..5ecba37 100644
+--- a/drivers/media/platform/mediatek/vcodec/decoder/vdec/vdec_vcu_if.c
++++ b/drivers/media/platform/mediatek/vcodec/decoder/vdec/vdec_vcu_if.c
+@@ -1,33 +1,23 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+  * Decoders whose firmware is the VCU daemon (vpud) of the MT8167, MT8168 and
+- * MT8365-class Android BSPs (see drivers/media/platform/mediatek/vcu).
++ * MT8365-class SoCs (see drivers/media/platform/mediatek/vcu).
+  *
+  * The daemon parses the bitstream and drives the decoder for every codec it
+  * knows, so one interface serves them all: the codec only selects the IPI
+  * channel. The messages and the instance structure the daemon keeps in the
+- * VCU's shared memory ("vsi") are its binary interface (the BSP's 4.14
+- * kernel, vdec_ipi_msg.h, built for arm64) and are kept here only.
++ * VCU's shared memory ("vsi") are its binary interface (vdec_ipi_msg.h of
++ * MediaTek's out-of-tree driver for the Linux release of the daemon) and are
++ * kept here only.
+  *
+- * Where the BSP passed kernel pointers through the daemon (to find the
+- * instance and the buffers again in its answers), this passes small
+- * handles, and the buffers reach the daemon as dma-bufs lent through the
+- * VCU (mtk_vcu_buf_lend()).
+- *
+- * The daemon writes a two-plane frame (MM21) as if the chroma followed the
+- * luma in one buffer, at the luma's address plus the luma size it reports
+- * (pic.fb_sz[0]), whatever chroma address it is given. V4L2 gives each
+- * plane its own buffer, so each frame is mapped for the decoder once more,
+- * the luma pages followed by the chroma pages at one contiguous device
+- * address (struct vdec_vcu_frame). Where the luma size is not a multiple of
+- * the page size, the first bytes of the chroma land past the luma in its
+- * last page: they are moved into place before the frame is displayed.
++ * Where that driver passes kernel pointers through the daemon (to find the
++ * instance and the buffers again in its answers), this passes small handles.
++ * The buffers are lent to the daemon through the VCU (mtk_vcu_buf_lend()),
++ * for it to map the bitstream, and the frames where it writes them itself.
+  */
+ 
+ #include <linux/dma-buf.h>
+-#include <linux/dma-mapping.h>
+ #include <linux/idr.h>
+-#include <linux/iosys-map.h>
+ #include <linux/kref.h>
+ #include <linux/slab.h>
+ #include <media/v4l2-mem2mem.h>
+@@ -42,9 +32,7 @@
+ /* ---- The daemon's interface ---- */
+ 
+ #define VCU_DEC_MAX_FB		32	/* VIDEO_MAX_FRAME of the BSP */
+-#define VCU_DEC_MAX_BS		32
+ #define VCU_DEC_MAX_PLANES	8	/* VIDEO_MAX_PLANES */
+-#define VCU_DEC_MAX_CODECS	128
+ #define VCU_DEC_NO_FB		0xff
+ 
+ enum vdec_vcu_msg_id {
+@@ -54,7 +42,6 @@ enum vdec_vcu_msg_id {
+ 	AP_IPIMSG_DEC_DEINIT = 0xA003,
+ 	AP_IPIMSG_DEC_RESET = 0xA004,
+ 	AP_IPIMSG_DEC_SET_PARAM = 0xA005,
+-	AP_IPIMSG_DEC_QUERY_CAP = 0xA006,
+ 
+ 	VCU_IPIMSG_DEC_INIT_ACK = 0xB000,
+ 	VCU_IPIMSG_DEC_START_ACK = 0xB001,
+@@ -62,7 +49,6 @@ enum vdec_vcu_msg_id {
+ 	VCU_IPIMSG_DEC_DEINIT_ACK = 0xB003,
+ 	VCU_IPIMSG_DEC_RESET_ACK = 0xB004,
+ 	VCU_IPIMSG_DEC_SET_PARAM_ACK = 0xB005,
+-	VCU_IPIMSG_DEC_QUERY_CAP_ACK = 0xB006,
+ 
+ 	/* The daemon's own requests. */
+ 	VCU_IPIMSG_DEC_WAITISR = 0xC000,
+@@ -79,41 +65,35 @@ enum vdec_vcu_msg_id {
+ #define VCU_DEC_NEED_MORE_OUTPUT_BUF	BIT(4)
+ #define VCU_DEC_CROP_CHANGED		BIT(5)
+ 
+-/* The BSP's enum vdec_get_param_type and enum vdec_set_param_type. */
+-#define VCU_DEC_CAP_SUPPORTED_FORMATS	8
+-#define VCU_DEC_CAP_FRAME_SIZES		9
++/* vdec_vcu_ap_set_param.id */
+ #define VCU_DEC_SET_FRAME_SIZE		1
+ 
+ struct vdec_vcu_ap_cmd {
+ 	u32 msg_id;
+-	u32 vcu_inst_addr;
++	u32 reserved;
++	u64 vcu_inst_addr;
+ };
+ 
+ struct vdec_vcu_ap_init {
+ 	u32 msg_id;
+-	u32 svp_mode;
++	u32 reserved;
+ 	u64 ap_inst_addr;
+ };
+ 
+ struct vdec_vcu_ap_dec_start {
+ 	u32 msg_id;
+-	u32 vcu_inst_addr;
+-	u32 data[3];		/* bytes used, buffer length, v4l2 buffer flags */
++	u32 reserved0;
++	u64 vcu_inst_addr;
++	u32 data[3];		/* bytes used, buffer length */
+ 	u32 reserved;
+ };
+ 
+ struct vdec_vcu_ap_set_param {
+ 	u32 msg_id;
+-	u32 vcu_inst_addr;
+-	u32 id;
+-	u32 data[8];
+-};
+-
+-struct vdec_vcu_ap_query_cap {
+-	u32 msg_id;
++	u32 reserved;
++	u64 vcu_inst_addr;
+ 	u32 id;
+-	u64 ap_inst_addr;
+-	u64 ap_data_addr;
++	u32 data[4];
+ };
+ 
+ /* Every message from the daemon starts like this. */
+@@ -127,29 +107,7 @@ struct vdec_vcu_init_ack {
+ 	u32 msg_id;
+ 	s32 status;
+ 	u64 ap_inst_addr;
+-	u32 vcu_inst_addr;
+-};
+-
+-struct vdec_vcu_query_cap_ack {
+-	u32 msg_id;
+-	s32 status;
+-	u64 ap_inst_addr;
+-	u32 id;
+-	u64 ap_data_addr;
+-	u32 vcu_data_addr;
+-};
+-
+-struct vdec_vcu_fmt {
+-	u32 fourcc;
+-	u32 type;		/* enum mtk_fmt_type */
+-	u32 num_planes;
+-};
+-
+-struct vdec_vcu_framesizes {
+-	u32 fourcc;
+-	u32 profile;
+-	u32 level;
+-	struct v4l2_frmsize_stepwise stepwise;
++	u64 vcu_inst_addr;
+ };
+ 
+ struct vdec_vcu_ring_fb {
+@@ -160,37 +118,24 @@ struct vdec_vcu_ring_fb {
+ 	u32 reserved;
+ };
+ 
+-struct vdec_vcu_ring_bs_list {
+-	u64 vdec_bs_va_list[VCU_DEC_MAX_BS];
+-	s32 read_idx;
+-	s32 write_idx;
+-	s32 count;
+-	s32 reserved;
+-};
+-
+ struct vdec_vcu_ring_fb_list {
+ 	struct vdec_vcu_ring_fb fb_list[VCU_DEC_MAX_FB];
+-	s32 read_idx;
+-	s32 write_idx;
+-	s32 count;
+-	s32 reserved;
++	u32 read_idx;
++	u32 write_idx;
++	u32 count;
++	u32 reserved;
+ };
+ 
+ struct vdec_vcu_dec_info {
+ 	u32 dpb_sz;
+ 	u32 vdec_changed_info;
+ 	u64 bs_dma;
+-	u64 bs_fd;		/* a VCU buffer cookie */
++	u64 bs_fd;		/* informative: the daemon maps by address */
+ 	u64 fb_dma[VCU_DEC_MAX_PLANES];
+-	u64 fb_fd[VCU_DEC_MAX_PLANES];	/* VCU buffer cookies */
+-	u64 vdec_bs_va;		/* our handle */
++	u64 fb_fd[VCU_DEC_MAX_PLANES];
+ 	u64 vdec_fb_va;		/* our handle */
+ 	u32 fb_num_planes;
+ 	u32 index;
+-	u32 wait_key_frame;
+-	u32 error_map;
+-	u32 timestamp;
+-	u32 queued_frame_buf_count;
+ };
+ 
+ struct vdec_vcu_pic_info {
+@@ -200,8 +145,9 @@ struct vdec_vcu_pic_info {
+ 	u32 buf_h;
+ 	u32 fb_sz[VCU_DEC_MAX_PLANES];
+ 	u32 bitdepth;
+-	u32 layout_mode;
+-	u32 fourcc;
++	u32 ufo_mode;
++	u32 colorspace;
++	u32 reserved;
+ };
+ 
+ struct vdec_vcu_color_desc {
+@@ -217,24 +163,15 @@ struct vdec_vcu_color_desc {
+ 	u32 min_display_mastering_luminance;
+ 	u32 max_content_light_level;
+ 	u32 max_pic_light_level;
+-	u32 is_hdr;
+ };
+ 
+ struct vdec_vcu_vsi {
+-	struct vdec_vcu_ring_bs_list list_free_bs;
+ 	struct vdec_vcu_ring_fb_list list_free;
+ 	struct vdec_vcu_ring_fb_list list_disp;
+ 	struct vdec_vcu_dec_info dec;
+ 	struct vdec_vcu_pic_info pic;
+ 	struct vdec_vcu_color_desc color_desc;
+ 	struct v4l2_rect crop;
+-	struct vdec_vcu_fmt video_formats[VCU_DEC_MAX_CODECS];
+-	struct vdec_vcu_framesizes vdec_framesizes[VCU_DEC_MAX_CODECS];
+-	u32 aspect_ratio;
+-	u32 fix_buffers;
+-	u32 fix_buffers_svp;
+-	u32 interlacing;
+-	u32 codec_type;
+ 	u8 crc_path[256];
+ 	u8 golden_path[256];
+ };
+@@ -246,19 +183,6 @@ static DEFINE_IDR(vdec_vcu_insts);
+ static DEFINE_MUTEX(vdec_vcu_lock);
+ static bool vdec_vcu_registered;
+ 
+-/* A two-plane frame buffer, mapped contiguously for the decoder. */
+-struct vdec_vcu_frame {
+-	void *key[2];			/* the vb2 planes' mem_priv */
+-	struct dma_buf *dbuf[2];
+-	struct dma_buf_attachment *att[2];
+-	struct sg_table *plane_sgt[2];
+-	struct sg_table sgt;
+-	dma_addr_t iova;
+-	size_t luma_span;		/* bytes of the luma buffer mapped */
+-	size_t luma_size;		/* pic.fb_sz[0] when mapped */
+-	bool mapped;
+-};
+-
+ struct vdec_vcu_inst {
+ 	struct kref ref;
+ 	u32 id;
+@@ -267,18 +191,15 @@ struct vdec_vcu_inst {
+ 	enum mtk_vcu_ipi_id ipi;
+ 
+ 	/* The daemon's instance, after AP_IPIMSG_DEC_INIT. */
+-	u32 vcu_inst_addr;
++	u64 vcu_inst_addr;
+ 	struct vdec_vcu_vsi *vsi;
+ 
+ 	/* The request in flight. */
+ 	bool waiting;
+ 	s32 status;
+-	void *query_out;
+-	size_t query_size;
+ 
+ 	/* Frame buffers by handle (vb2 index + 1). */
+ 	struct vdec_fb *fb[VB2_MAX_FRAME];
+-	struct vdec_vcu_frame frame[VB2_MAX_FRAME];
+ };
+ 
+ static void vdec_vcu_inst_free(struct kref *ref)
+@@ -306,7 +227,7 @@ static void vdec_vcu_inst_put(struct vdec_vcu_inst *inst)
+ }
+ 
+ /* A daemon address that must hold @size bytes of the shared memory. */
+-static void *vdec_vcu_map(struct vdec_vcu_inst *inst, u32 addr, size_t size)
++static void *vdec_vcu_map(struct vdec_vcu_inst *inst, u64 addr, size_t size)
+ {
+ 	void *start = mtk_vcu_mapping_dm_addr(inst->vcu, addr);
+ 
+@@ -346,7 +267,6 @@ static int vdec_vcu_ipi_handler(void *data, unsigned int len, void *priv)
+ 	case VCU_IPIMSG_DEC_DEINIT_ACK:
+ 	case VCU_IPIMSG_DEC_RESET_ACK:
+ 	case VCU_IPIMSG_DEC_SET_PARAM_ACK:
+-	case VCU_IPIMSG_DEC_QUERY_CAP_ACK:
+ 		if (!inst->waiting) {
+ 			mtk_v4l2_vdec_err(inst->ctx, "late answer %#x", msg->msg_id);
+ 			break;
+@@ -364,16 +284,6 @@ static int vdec_vcu_ipi_handler(void *data, unsigned int len, void *priv)
+ 			inst->vcu_inst_addr = ack->vcu_inst_addr;
+ 			if (!inst->vsi)
+ 				inst->status = -EINVAL;
+-		} else if (msg->msg_id == VCU_IPIMSG_DEC_QUERY_CAP_ACK &&
+-			   len >= sizeof(struct vdec_vcu_query_cap_ack)) {
+-			struct vdec_vcu_query_cap_ack *ack = data;
+-			void *src = vdec_vcu_map(inst, ack->vcu_data_addr,
+-						 inst->query_size);
+-
+-			if (src && inst->query_out)
+-				memcpy(inst->query_out, src, inst->query_size);
+-			else
+-				inst->status = -EINVAL;
+ 		}
+ answered:
+ 		inst->waiting = false;
+@@ -390,13 +300,17 @@ static int vdec_vcu_ipi_handler(void *data, unsigned int len, void *priv)
+ 
+ static int vdec_vcu_register_ipis(struct platform_device *vcu)
+ {
+-	int id, ret = 0;
++	static const enum mtk_vcu_ipi_id ids[] = {
++		MTK_VCU_IPI_VDEC_H264, MTK_VCU_IPI_VDEC_H265,
++		MTK_VCU_IPI_VDEC_VP8, MTK_VCU_IPI_VDEC_VP9,
++		MTK_VCU_IPI_VDEC_MPEG4, MTK_VCU_IPI_VDEC_MPEG12,
++	};
++	int i, ret = 0;
+ 
+ 	mutex_lock(&vdec_vcu_lock);
+ 	if (!vdec_vcu_registered) {
+-		for (id = MTK_VCU_IPI_VDEC_COMMON;
+-		     id <= MTK_VCU_IPI_VDEC_RV40 && !ret; id++)
+-			ret = mtk_vcu_ipi_register(vcu, id, vdec_vcu_ipi_handler,
++		for (i = 0; i < ARRAY_SIZE(ids) && !ret; i++)
++			ret = mtk_vcu_ipi_register(vcu, ids[i], vdec_vcu_ipi_handler,
+ 						   "vdec", NULL);
+ 		vdec_vcu_registered = !ret;
+ 	}
+@@ -441,6 +355,10 @@ static void vdec_vcu_inst_del(struct vdec_vcu_inst *inst)
+ 	vdec_vcu_inst_put(inst);
+ }
+ 
++/*
++ * Returns 0, a negative error, or the daemon's positive status: the bitstream
++ * holds another frame, and the request has to be repeated with a new buffer.
++ */
+ static int vdec_vcu_send(struct vdec_vcu_inst *inst, void *msg, unsigned int len)
+ {
+ 	int ret;
+@@ -453,12 +371,12 @@ static int vdec_vcu_send(struct vdec_vcu_inst *inst, void *msg, unsigned int len
+ 		mtk_v4l2_vdec_err(inst->ctx, "message %#x: %d", *(u32 *)msg, ret);
+ 		return ret == -ETIMEDOUT ? -EIO : ret;
+ 	}
+-	if (inst->status) {
++	if (inst->status < 0) {
+ 		mtk_v4l2_vdec_dbg(1, inst->ctx, "message %#x: status %d",
+ 				  *(u32 *)msg, inst->status);
+ 		return -EINVAL;
+ 	}
+-	return 0;
++	return inst->status;
+ }
+ 
+ static int vdec_vcu_send_cmd(struct vdec_vcu_inst *inst, u32 msg_id)
+@@ -484,8 +402,6 @@ static int vdec_vcu_set_param(struct vdec_vcu_inst *inst, u32 id,
+ 	return vdec_vcu_send(inst, &msg, sizeof(msg));
+ }
+ 
+-/* ---- Codec capabilities ---- */
+-
+ static enum mtk_vcu_ipi_id vdec_vcu_ipi_of(u32 fourcc)
+ {
+ 	switch (fourcc) {
+@@ -499,10 +415,6 @@ static enum mtk_vcu_ipi_id vdec_vcu_ipi_of(u32 fourcc)
+ 		return MTK_VCU_IPI_VDEC_VP9;
+ 	case V4L2_PIX_FMT_MPEG4:
+ 		return MTK_VCU_IPI_VDEC_MPEG4;
+-	case V4L2_PIX_FMT_H263:
+-		return MTK_VCU_IPI_VDEC_H263;
+-	case V4L2_PIX_FMT_XVID:
+-		return MTK_VCU_IPI_VDEC_XVID;
+ 	case V4L2_PIX_FMT_MPEG1:
+ 	case V4L2_PIX_FMT_MPEG2:
+ 		return MTK_VCU_IPI_VDEC_MPEG12;
+@@ -511,131 +423,6 @@ static enum mtk_vcu_ipi_id vdec_vcu_ipi_of(u32 fourcc)
+ 	}
+ }
+ 
+-/* The daemon's names for coded formats that V4L2 names otherwise. */
+-#define VCU_FOURCC_H265		v4l2_fourcc('H', '2', '6', '5')
+-
+-static u32 vdec_vcu_v4l2_fourcc(u32 fourcc)
+-{
+-	return fourcc == VCU_FOURCC_H265 ? V4L2_PIX_FMT_HEVC : fourcc;
+-}
+-
+-/*
+- * The frame formats of the daemon that V4L2 defines: MM21, two planes. It
+- * lists more of the BSP (M21S, MT21, NV12 and others), but it lays out the
+- * frames itself by the number of planes the kernel gives it
+- * (vsi.dec.fb_num_planes): two planes are MM21, one is M21S.
+- */
+-static bool vdec_vcu_v4l2_frame_fmt(const struct vdec_vcu_fmt *f)
+-{
+-	return f->fourcc == V4L2_PIX_FMT_MM21 && f->num_planes == 2;
+-}
+-
+-static int vdec_vcu_query(struct mtk_vcodec_dec_ctx *ctx, u32 id, void *out,
+-			  size_t size)
+-{
+-	struct vdec_vcu_ap_query_cap msg = {
+-		.msg_id = AP_IPIMSG_DEC_QUERY_CAP,
+-		.id = id,
+-	};
+-	struct vdec_vcu_inst *inst;
+-	int ret;
+-
+-	inst = vdec_vcu_inst_new(ctx, MTK_VCU_IPI_VDEC_COMMON);
+-	if (IS_ERR(inst))
+-		return PTR_ERR(inst);
+-	inst->query_out = out;
+-	inst->query_size = size;
+-	msg.ap_inst_addr = inst->id;
+-	ret = vdec_vcu_send(inst, &msg, sizeof(msg));
+-	vdec_vcu_inst_del(inst);
+-	return ret;
+-}
+-
+-/*
+- * Fills @fmts (room for @max) with the coded formats the daemon decodes and
+- * the frame formats it writes, the coded ones first: the daemon is the only
+- * one to know them.
+- */
+-int vdec_vcu_query_formats(struct mtk_vcodec_dec_ctx *ctx,
+-			   struct mtk_video_fmt *fmts, unsigned int max)
+-{
+-	struct vdec_vcu_fmt *vfmt;
+-	struct vdec_vcu_framesizes *vfs;
+-	unsigned int i, j, n = 0, pass;
+-	int ret;
+-
+-	vfmt = kcalloc(VCU_DEC_MAX_CODECS, sizeof(*vfmt), GFP_KERNEL);
+-	vfs = kcalloc(VCU_DEC_MAX_CODECS, sizeof(*vfs), GFP_KERNEL);
+-	if (!vfmt || !vfs) {
+-		ret = -ENOMEM;
+-		goto out;
+-	}
+-	ret = vdec_vcu_query(ctx, VCU_DEC_CAP_SUPPORTED_FORMATS, vfmt,
+-			     VCU_DEC_MAX_CODECS * sizeof(*vfmt));
+-	if (!ret)
+-		ret = vdec_vcu_query(ctx, VCU_DEC_CAP_FRAME_SIZES, vfs,
+-				     VCU_DEC_MAX_CODECS * sizeof(*vfs));
+-	if (ret)
+-		goto out;
+-
+-	for (i = 0; i < VCU_DEC_MAX_CODECS; i++) {
+-		if (vfmt[i].fourcc)
+-			mtk_v4l2_vdec_dbg(0, ctx, "daemon format %p4cc type %u planes %u",
+-					  &vfmt[i].fourcc, vfmt[i].type,
+-					  vfmt[i].num_planes);
+-		if (vfs[i].fourcc)
+-			mtk_v4l2_vdec_dbg(0, ctx, "daemon size %p4cc %ux%u..%ux%u",
+-					  &vfs[i].fourcc,
+-					  vfs[i].stepwise.min_width,
+-					  vfs[i].stepwise.min_height,
+-					  vfs[i].stepwise.max_width,
+-					  vfs[i].stepwise.max_height);
+-	}
+-
+-	for (pass = 0; pass < 2; pass++) {
+-		for (i = 0; i < VCU_DEC_MAX_CODECS && n < max; i++) {
+-			struct mtk_video_fmt *f = &fmts[n];
+-
+-			if (!vfmt[i].fourcc)
+-				continue;
+-			if (pass == 0 && (vfmt[i].type != MTK_FMT_DEC ||
+-					  vdec_vcu_ipi_of(vdec_vcu_v4l2_fourcc(vfmt[i].fourcc)) ==
+-					  MTK_VCU_IPI_INIT))
+-				continue;
+-			if (pass == 1 && (vfmt[i].type != MTK_FMT_FRAME ||
+-					  !vdec_vcu_v4l2_frame_fmt(&vfmt[i])))
+-				continue;
+-
+-			memset(f, 0, sizeof(*f));
+-			f->fourcc = pass == 0 ? vdec_vcu_v4l2_fourcc(vfmt[i].fourcc) :
+-					   vfmt[i].fourcc;
+-			f->type = vfmt[i].type;
+-			f->num_planes = pass == 0 ? 1 : vfmt[i].num_planes;
+-			if (pass == 1) {
+-				n++;
+-				continue;
+-			}
+-			f->flags = V4L2_FMT_FLAG_DYN_RESOLUTION;
+-			f->frmsize = (struct v4l2_frmsize_stepwise){
+-				MTK_VDEC_MIN_W, MTK_VDEC_MAX_W, 16,
+-				MTK_VDEC_MIN_H, MTK_VDEC_MAX_H, 16 };
+-			for (j = 0; j < VCU_DEC_MAX_CODECS; j++) {
+-				if (vfs[j].fourcc != vfmt[i].fourcc ||
+-				    !vfs[j].stepwise.max_width)
+-					continue;
+-				f->frmsize = vfs[j].stepwise;
+-				break;
+-			}
+-			n++;
+-		}
+-	}
+-	ret = n;
+-out:
+-	kfree(vfs);
+-	kfree(vfmt);
+-	return ret;
+-}
+-
+ /* ---- Decoding ---- */
+ 
+ static int vdec_vcu_init(struct mtk_vcodec_dec_ctx *ctx)
+@@ -665,7 +452,7 @@ static int vdec_vcu_init(struct mtk_vcodec_dec_ctx *ctx)
+ 		goto err_deinit;
+ 
+ 	ctx->drv_handle = inst;
+-	mtk_v4l2_vdec_dbg(0, ctx, "%p4cc decoder instance %u (daemon %#x)",
++	mtk_v4l2_vdec_dbg(0, ctx, "%p4cc decoder instance %u (daemon %#llx)",
+ 			  &src->fmt->fourcc, inst->id, inst->vcu_inst_addr);
+ 	return 0;
+ 
+@@ -676,17 +463,11 @@ static int vdec_vcu_init(struct mtk_vcodec_dec_ctx *ctx)
+ 	return ret;
+ }
+ 
+-static void vdec_vcu_frame_unmap(struct vdec_vcu_inst *inst,
+-				 struct vdec_vcu_frame *f);
+-
+ static void vdec_vcu_deinit(void *h_vdec)
+ {
+ 	struct vdec_vcu_inst *inst = h_vdec;
+-	unsigned int i;
+ 
+ 	vdec_vcu_send_cmd(inst, AP_IPIMSG_DEC_DEINIT);
+-	for (i = 0; i < VB2_MAX_FRAME; i++)
+-		vdec_vcu_frame_unmap(inst, &inst->frame[i]);
+ 	vdec_vcu_inst_del(inst);
+ }
+ 
+@@ -711,183 +492,26 @@ static struct dma_buf *vdec_vcu_plane_dmabuf(struct vb2_buffer *vb,
+ }
+ 
+ static int vdec_vcu_lend(struct vdec_vcu_inst *inst, struct vb2_buffer *vb,
+-			 unsigned int plane, u64 *cookie)
++			 unsigned int plane)
+ {
+ 	struct dma_buf *dbuf = vdec_vcu_plane_dmabuf(vb, plane);
+-	u32 c;
+ 	int ret;
+ 
+ 	if (IS_ERR(dbuf))
+ 		return PTR_ERR(dbuf);
+ 	ret = mtk_vcu_buf_lend(inst->vcu, MTK_VCU_VDEC, dbuf,
+-			       vb2_dma_contig_plane_dma_addr(vb, plane), &c);
++			       vb2_dma_contig_plane_dma_addr(vb, plane));
+ 	dma_buf_put(dbuf);
+-	if (!ret)
+-		*cookie = c;
+ 	return ret;
+ }
+ 
+-/* ---- Two-plane frames, contiguous for the daemon ---- */
+-
+-static struct device *vdec_vcu_dev(struct vdec_vcu_inst *inst)
+-{
+-	return &inst->ctx->dev->plat_dev->dev;
+-}
+-
+-static void vdec_vcu_frame_unmap(struct vdec_vcu_inst *inst,
+-				 struct vdec_vcu_frame *f)
+-{
+-	unsigned int p;
+-
+-	if (f->mapped) {
+-		dma_unmap_sgtable(vdec_vcu_dev(inst), &f->sgt, DMA_BIDIRECTIONAL,
+-				  DMA_ATTR_SKIP_CPU_SYNC);
+-		f->mapped = false;
+-	}
+-	sg_free_table(&f->sgt);
+-	for (p = 0; p < 2; p++) {
+-		if (f->plane_sgt[p])
+-			dma_buf_unmap_attachment_unlocked(f->att[p], f->plane_sgt[p],
+-							  DMA_BIDIRECTIONAL);
+-		if (f->att[p])
+-			dma_buf_detach(f->dbuf[p], f->att[p]);
+-		if (f->dbuf[p])
+-			dma_buf_put(f->dbuf[p]);
+-	}
+-	memset(f, 0, sizeof(*f));
+-}
+-
+-/*
+- * Maps the planes of vb, luma then chroma, at one device address, unless
+- * they are mapped so already.
+- */
+-static int vdec_vcu_frame_map(struct vdec_vcu_inst *inst, struct vb2_buffer *vb,
+-			      size_t luma_size)
+-{
+-	struct device *dev = vdec_vcu_dev(inst);
+-	struct vdec_vcu_frame *f = &inst->frame[vb->index];
+-	struct scatterlist *s, *d;
+-	unsigned int p, i, n = 0;
+-	dma_addr_t next;
+-	int ret;
+-
+-	if (f->mapped && f->key[0] == vb->planes[0].mem_priv &&
+-	    f->key[1] == vb->planes[1].mem_priv && f->luma_size == luma_size)
+-		return 0;
+-	vdec_vcu_frame_unmap(inst, f);
+-
+-	for (p = 0; p < 2; p++) {
+-		f->key[p] = vb->planes[p].mem_priv;
+-		f->dbuf[p] = vdec_vcu_plane_dmabuf(vb, p);
+-		if (IS_ERR(f->dbuf[p])) {
+-			ret = PTR_ERR(f->dbuf[p]);
+-			f->dbuf[p] = NULL;
+-			goto err;
+-		}
+-		f->att[p] = dma_buf_attach(f->dbuf[p], dev);
+-		if (IS_ERR(f->att[p])) {
+-			ret = PTR_ERR(f->att[p]);
+-			f->att[p] = NULL;
+-			goto err;
+-		}
+-		f->plane_sgt[p] = dma_buf_map_attachment_unlocked(f->att[p],
+-								  DMA_BIDIRECTIONAL);
+-		if (IS_ERR(f->plane_sgt[p])) {
+-			ret = PTR_ERR(f->plane_sgt[p]);
+-			f->plane_sgt[p] = NULL;
+-			goto err;
+-		}
+-		n += f->plane_sgt[p]->orig_nents;
+-	}
+-
+-	ret = sg_alloc_table(&f->sgt, n, GFP_KERNEL);
+-	if (ret)
+-		goto err;
+-	d = f->sgt.sgl;
+-	for (p = 0; p < 2; p++) {
+-		for_each_sgtable_sg(f->plane_sgt[p], s, i) {
+-			/* Whole pages, or the planes would not abut. */
+-			if (s->offset || !PAGE_ALIGNED(s->length)) {
+-				ret = -EINVAL;
+-				goto err;
+-			}
+-			sg_set_page(d, sg_page(s), s->length, 0);
+-			if (!p)
+-				f->luma_span += s->length;
+-			d = sg_next(d);
+-		}
+-	}
+-	if (f->luma_span < luma_size) {
+-		ret = -EINVAL;
+-		goto err;
+-	}
+-
+-	ret = dma_map_sgtable(dev, &f->sgt, DMA_BIDIRECTIONAL,
+-			      DMA_ATTR_SKIP_CPU_SYNC);
+-	if (ret)
+-		goto err;
+-	f->mapped = true;
+-	f->iova = sg_dma_address(f->sgt.sgl);
+-	next = f->iova;
+-	for_each_sgtable_dma_sg(&f->sgt, s, i) {
+-		if (sg_dma_address(s) != next) {
+-			ret = -EINVAL;
+-			goto err;
+-		}
+-		next += sg_dma_len(s);
+-	}
+-	f->luma_size = luma_size;
+-	return 0;
+-
+-err:
+-	mtk_v4l2_vdec_err(inst->ctx, "cannot map frame %u contiguously (%d)",
+-			  vb->index, ret);
+-	vdec_vcu_frame_unmap(inst, f);
+-	return ret;
+-}
+-
+-/*
+- * The chroma the decoder wrote past the luma, in the luma buffer's last
+- * page, goes to the start of the chroma buffer, after the rest.
+- */
+-static void vdec_vcu_frame_fixup(struct vdec_vcu_inst *inst,
+-				 struct vdec_vcu_frame *f, size_t chroma_size)
+-{
+-	size_t gap = f->luma_span - f->luma_size;
+-	struct iosys_map y, c;
+-
+-	if (!f->mapped || !gap)
+-		return;
+-	if (dma_buf_vmap_unlocked(f->dbuf[0], &y))
+-		goto err;
+-	if (dma_buf_vmap_unlocked(f->dbuf[1], &c)) {
+-		dma_buf_vunmap_unlocked(f->dbuf[0], &y);
+-		goto err;
+-	}
+-	dma_buf_begin_cpu_access(f->dbuf[0], DMA_FROM_DEVICE);
+-	dma_buf_begin_cpu_access(f->dbuf[1], DMA_BIDIRECTIONAL);
+-	if (gap < chroma_size) {
+-		memmove(c.vaddr + gap, c.vaddr, chroma_size - gap);
+-		memcpy(c.vaddr, y.vaddr + f->luma_size, gap);
+-	} else {
+-		memcpy(c.vaddr, y.vaddr + f->luma_size, chroma_size);
+-	}
+-	dma_buf_end_cpu_access(f->dbuf[1], DMA_BIDIRECTIONAL);
+-	dma_buf_end_cpu_access(f->dbuf[0], DMA_FROM_DEVICE);
+-	dma_buf_vunmap_unlocked(f->dbuf[1], &c);
+-	dma_buf_vunmap_unlocked(f->dbuf[0], &y);
+-	return;
+-err:
+-	mtk_v4l2_vdec_err(inst->ctx, "cannot move the chroma into place");
+-}
+-
+ static void vdec_vcu_put_fb_to_free(struct vdec_vcu_inst *inst,
+ 				    struct vdec_fb *fb, u32 handle)
+ {
+ 	struct vdec_vcu_ring_fb_list *list = &inst->vsi->list_free;
+-	s32 w = READ_ONCE(list->write_idx);
++	u32 w = READ_ONCE(list->write_idx);
+ 
+-	if (list->count >= VCU_DEC_MAX_FB || w < 0 || w >= VCU_DEC_MAX_FB) {
++	if (list->count >= VCU_DEC_MAX_FB || w >= VCU_DEC_MAX_FB) {
+ 		mtk_v4l2_vdec_err(inst->ctx, "free frame list full");
+ 		return;
+ 	}
+@@ -929,8 +553,8 @@ static int vdec_vcu_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
+ 	memset(&vsi->dec.fb_dma, 0, sizeof(vsi->dec.fb_dma));
+ 	memset(&vsi->dec.fb_fd, 0, sizeof(vsi->dec.fb_fd));
+ 	vsi->dec.bs_dma = bs->dma_addr;
+-	vsi->dec.vdec_bs_va = src->vb2_buf.index + 1;
+-	ret = vdec_vcu_lend(inst, &src->vb2_buf, 0, &vsi->dec.bs_fd);
++	vsi->dec.bs_fd = 0;
++	ret = vdec_vcu_lend(inst, &src->vb2_buf, 0);
+ 	if (ret)
+ 		goto out;
+ 
+@@ -945,29 +569,9 @@ static int vdec_vcu_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
+ 		fb_handle = dst->index + 1;
+ 		inst->fb[dst->index] = fb;
+ 
+-		if (planes == 2) {
+-			struct vdec_vcu_frame *f = &inst->frame[dst->index];
+-			u32 cookie;
+-
+-			ret = vdec_vcu_frame_map(inst, dst, vsi->pic.fb_sz[0]);
+-			if (ret)
+-				goto out;
+-			vsi->dec.fb_dma[0] = f->iova;
+-			vsi->dec.fb_dma[1] = f->iova + f->luma_size;
+-			ret = mtk_vcu_buf_lend(inst->vcu, MTK_VCU_VDEC, f->dbuf[0],
+-					       f->iova, &cookie);
+-			if (!ret) {
+-				vsi->dec.fb_fd[0] = cookie;
+-				ret = mtk_vcu_buf_lend(inst->vcu, MTK_VCU_VDEC,
+-						       f->dbuf[1],
+-						       f->iova + f->luma_span,
+-						       &cookie);
+-				vsi->dec.fb_fd[1] = cookie;
+-			}
+-		} else {
+-			vsi->dec.fb_dma[0] = fb->base_y.dma_addr;
+-			for (i = 0; i < planes && !ret; i++)
+-				ret = vdec_vcu_lend(inst, dst, i, &vsi->dec.fb_fd[i]);
++		for (i = 0; i < planes && !ret; i++) {
++			vsi->dec.fb_dma[i] = vb2_dma_contig_plane_dma_addr(dst, i);
++			ret = vdec_vcu_lend(inst, dst, i);
+ 		}
+ 		if (ret)
+ 			goto out;
+@@ -977,23 +581,19 @@ static int vdec_vcu_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
+ 
+ 	msg.data[0] = bs->size;
+ 	msg.data[1] = vb2_plane_size(&src->vb2_buf, 0);
+-	msg.data[2] = src->flags;
+ 	ret = vdec_vcu_send(inst, &msg, sizeof(msg));
+ 
+ 	changed = READ_ONCE(vsi->dec.vdec_changed_info);
+-	if (!ret && (changed & (VCU_DEC_HW_NOT_SUPPORT | VCU_DEC_NEED_SEQ_HEADER))) {
++	if (ret >= 0 && (changed & (VCU_DEC_HW_NOT_SUPPORT | VCU_DEC_NEED_SEQ_HEADER))) {
+ 		mtk_v4l2_vdec_dbg(0, ctx, "cannot decode (%#x)", changed);
+ 		ret = -EINVAL;
+ 	}
+ 	if (!ret)
+ 		*res_chg = !!(changed & VCU_DEC_RES_CHANGE);
+ 
+-	/* The kernel returns the bitstream itself; the daemon is done with it. */
+-	vsi->list_free_bs.read_idx = vsi->list_free_bs.write_idx;
+-	vsi->list_free_bs.count = 0;
+ out:
+ 	mtk_vcu_buf_return_all(inst->vcu, MTK_VCU_VDEC);
+-	if (ret && fb)
++	if (ret < 0 && fb)
+ 		vdec_vcu_put_fb_to_free(inst, fb, fb_handle);
+ 	return ret;
+ }
+@@ -1002,14 +602,14 @@ static void vdec_vcu_get_fb(struct vdec_vcu_inst *inst,
+ 			    struct vdec_vcu_ring_fb_list *list, bool disp,
+ 			    struct vdec_fb **out)
+ {
+-	s32 r = READ_ONCE(list->read_idx);
++	u32 r = READ_ONCE(list->read_idx);
+ 	u64 handle;
+ 
+ 	*out = NULL;
+-	if (READ_ONCE(list->count) <= 0)
++	if (!READ_ONCE(list->count))
+ 		return;
+-	if (r < 0 || r >= VCU_DEC_MAX_FB) {
+-		mtk_v4l2_vdec_err(inst->ctx, "bad frame list index %d", r);
++	if (r >= VCU_DEC_MAX_FB) {
++		mtk_v4l2_vdec_err(inst->ctx, "bad frame list index %u", r);
+ 		return;
+ 	}
+ 	handle = READ_ONCE(list->fb_list[r].vdec_fb_va);
+@@ -1031,20 +631,9 @@ static int vdec_vcu_get_param(void *h_vdec, enum vdec_get_param_type type,
+ 	struct vdec_vcu_vsi *vsi = inst->vsi;
+ 
+ 	switch (type) {
+-	case GET_PARAM_DISP_FRAME_BUFFER: {
+-		struct vdec_fb **fb = out;
+-
+-		vdec_vcu_get_fb(inst, &vsi->list_disp, true, fb);
+-		if (*fb) {
+-			struct mtk_video_dec_buf *buf =
+-				container_of(*fb, struct mtk_video_dec_buf, frame_buffer);
+-
+-			vdec_vcu_frame_fixup(inst,
+-					     &inst->frame[buf->m2m_buf.vb.vb2_buf.index],
+-					     vsi->pic.fb_sz[1]);
+-		}
++	case GET_PARAM_DISP_FRAME_BUFFER:
++		vdec_vcu_get_fb(inst, &vsi->list_disp, true, out);
+ 		break;
+-	}
+ 	case GET_PARAM_FREE_FRAME_BUFFER:
+ 		vdec_vcu_get_fb(inst, &vsi->list_free, false, out);
+ 		break;
+@@ -1057,14 +646,12 @@ static int vdec_vcu_get_param(void *h_vdec, enum vdec_get_param_type type,
+ 		pic->buf_h = vsi->pic.buf_h;
+ 		pic->fb_sz[0] = vsi->pic.fb_sz[0];
+ 		pic->fb_sz[1] = vsi->pic.fb_sz[1];
+-		/*
+-		 * The daemon reports its own name for the layout (M21S for
+-		 * MM21); the frame format stays the one the queue has.
+-		 */
++		/* The daemon always writes the layout of MM21. */
+ 		pic->cap_fourcc = inst->ctx->q_data[MTK_Q_DATA_DST].fmt->fourcc;
+-		mtk_v4l2_vdec_dbg(1, inst->ctx, "pic %ux%u buf %ux%u sz %u/%u daemon %p4cc",
++		mtk_v4l2_vdec_dbg(1, inst->ctx, "pic %ux%u buf %ux%u sz %u/%u bits %u ufo %u",
+ 				  pic->pic_w, pic->pic_h, pic->buf_w, pic->buf_h,
+-				  pic->fb_sz[0], pic->fb_sz[1], &vsi->pic.fourcc);
++				  pic->fb_sz[0], pic->fb_sz[1], vsi->pic.bitdepth,
++				  vsi->pic.ufo_mode);
+ 		break;
+ 	}
+ 	case GET_PARAM_CROP_INFO:
+diff --git a/drivers/media/platform/mediatek/vcodec/decoder/vdec_drv_if.h b/drivers/media/platform/mediatek/vcodec/decoder/vdec_drv_if.h
+index b6ff407..d79ab70 100644
+--- a/drivers/media/platform/mediatek/vcodec/decoder/vdec_drv_if.h
++++ b/drivers/media/platform/mediatek/vcodec/decoder/vdec_drv_if.h
+@@ -63,9 +63,6 @@ extern const struct vdec_common_if vdec_hevc_slice_multi_if;
+ extern const struct vdec_common_if vdec_av1_slice_lat_if;
+ extern const struct vdec_common_if vdec_vcu_if;
+ 
+-int vdec_vcu_query_formats(struct mtk_vcodec_dec_ctx *ctx,
+-			   struct mtk_video_fmt *fmts, unsigned int max);
+-
+ /**
+  * vdec_if_init() - initialize decode driver
+  * @ctx	: [in] v4l2 context
+diff --git a/drivers/media/platform/mediatek/vcodec/encoder/venc/venc_vcu_if.c b/drivers/media/platform/mediatek/vcodec/encoder/venc/venc_vcu_if.c
+index 8ee925a..99daf4f 100644
+--- a/drivers/media/platform/mediatek/vcodec/encoder/venc/venc_vcu_if.c
++++ b/drivers/media/platform/mediatek/vcodec/encoder/venc/venc_vcu_if.c
+@@ -1,20 +1,20 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+  * Encoders whose firmware is the VCU daemon (vpud) of the MT8167, MT8168 and
+- * MT8365-class Android BSPs (see drivers/media/platform/mediatek/vcu).
++ * MT8365-class SoCs (see drivers/media/platform/mediatek/vcu).
+  *
+  * The daemon writes the headers and drives the encoder for every codec it
+  * knows, so one interface serves them all: the codec only selects the IPI
+  * channel. The messages and the instance structure the daemon keeps in the
+- * VCU's shared memory ("vsi") are its binary interface (the BSP's 4.14
+- * kernel, venc_ipi_msg.h, built for arm64) and are kept here only.
++ * VCU's shared memory ("vsi") are its binary interface (venc_ipi_msg.h of
++ * MediaTek's out-of-tree driver for the Linux release of the daemon) and are
++ * kept here only.
+  *
+- * Where the BSP passed kernel pointers through the daemon (to find the
+- * instance and the buffers again), this passes small handles, and the
+- * buffers reach the daemon as dma-bufs lent through the VCU
+- * (mtk_vcu_buf_lend()). While it encodes, the daemon asks for the encoder's
+- * power and clocks and waits for its interrupt through the kernel; it
+- * reports the encoded buffers in a ring of the instance structure.
++ * Where that driver passes kernel pointers through the daemon (to find the
++ * instance again), this passes small handles. The buffers are lent to the
++ * daemon through the VCU (mtk_vcu_buf_lend()), which maps them by their
++ * device address. While it encodes, the daemon asks for the encoder's power
++ * and clocks and waits for its interrupt through the kernel.
+  */
+ 
+ #include <linux/dma-buf.h>
+@@ -35,8 +35,6 @@
+ 
+ /* ---- The daemon's interface ---- */
+ 
+-#define VCU_ENC_MAX_BUFS	32	/* VIDEO_MAX_FRAME of the BSP */
+-#define VCU_ENC_MAX_PLANES	8	/* VIDEO_MAX_PLANES */
+ #define VCU_ENC_IN_PLANES	3
+ 
+ enum venc_vcu_msg_id {
+@@ -49,14 +47,11 @@ enum venc_vcu_msg_id {
+ 	VCU_IPIMSG_ENC_SET_PARAM_DONE = 0xD001,
+ 	VCU_IPIMSG_ENC_ENCODE_DONE = 0xD002,
+ 	VCU_IPIMSG_ENC_DEINIT_DONE = 0xD003,
+-	VCU_IPIMSG_ENC_QUERY_CAP_ACK = 0xD004,
+-	VCU_IPIMSG_ENC_ENCODE_ACK = 0xD005,
+ 
+ 	/* The daemon's own requests. */
+-	VCU_IPIMSG_ENC_POWER_ON = 0xE000,
+-	VCU_IPIMSG_ENC_POWER_OFF = 0xE001,
+-	VCU_IPIMSG_ENC_WAIT_ISR = 0xE002,
+-	VCU_IPIMSG_ENC_PUT_BUFFER = 0xE003,
++	VCU_IPIMSG_ENC_POWER_ON = 0xD004,
++	VCU_IPIMSG_ENC_POWER_OFF = 0xD005,
++	VCU_IPIMSG_ENC_WAIT_ISR = 0xD006,
+ };
+ 
+ /* venc_vcu_ap_encode.bs_mode */
+@@ -73,29 +68,28 @@ struct venc_vcu_ap_init {
+ 
+ struct venc_vcu_ap_set_param {
+ 	u32 msg_id;
+-	u32 vcu_inst_addr;
++	u32 reserved;
++	u64 vcu_inst_addr;
+ 	u32 param_id;		/* enum venc_set_param_type */
+ 	u32 data_item;
+-	u32 data[8];
++	u32 data[4];
+ };
+ 
+ struct venc_vcu_ap_encode {
+ 	u32 msg_id;
+-	u32 vcu_inst_addr;
++	u8 bs_mode;		/* enum venc_vcu_bs_mode */
++	u8 fb_num_planes;
++	u64 vcu_inst_addr;
+ 	u32 input_addr[VCU_ENC_IN_PLANES];
+ 	u32 input_size[VCU_ENC_IN_PLANES];
+ 	u32 bs_addr;
+ 	u32 bs_size;
+-	u32 data_offset[VCU_ENC_IN_PLANES];
+-	s16 input_fd[VCU_ENC_IN_PLANES];	/* VCU cookies */
+-	s16 bs_fd;
+-	u8 fb_num_planes;
+-	u8 bs_mode;
+ };
+ 
+ struct venc_vcu_ap_deinit {
+ 	u32 msg_id;
+-	u32 vcu_inst_addr;
++	u32 reserved;
++	u64 vcu_inst_addr;
+ };
+ 
+ /* Every message from the daemon starts like this. */
+@@ -109,10 +103,28 @@ struct venc_vcu_init_ack {
+ 	u32 msg_id;
+ 	s32 status;
+ 	u64 ap_inst_addr;
+-	u32 vcu_inst_addr;
++	u64 vcu_inst_addr;
++	u32 reserved;
++};
++
++struct venc_vcu_encode_ack {
++	u32 msg_id;
++	s32 status;
++	u64 ap_inst_addr;
++	u32 state;		/* enum venc_vcu_enc_state */
++	u32 is_key_frm;
++	u32 bs_size;
+ 	u32 reserved;
+ };
+ 
++/* venc_vcu_encode_ack.state */
++enum venc_vcu_enc_state {
++	VCU_ENC_STATE_FRAME,
++	VCU_ENC_STATE_PART,	/* the bitstream buffer is full */
++	VCU_ENC_STATE_SKIP,
++	VCU_ENC_STATE_ERROR,
++};
++
+ struct venc_vcu_wait_isr {
+ 	u32 msg_id;
+ 	s32 status;
+@@ -134,45 +146,12 @@ struct venc_vcu_config {
+ 	u32 profile;
+ 	u32 level;
+ 	u32 wfd;
+-	u32 operationrate;
+ 	u32 scenario;
+-	u32 prependheader;
+-	u32 bitratemode;
+-	u32 roi_rc_qp;
+-	u32 roion;
+-};
+-
+-/* The encoded buffers, as the daemon gives them back. */
+-struct venc_vcu_ring {
+-	u64 bs_va[VCU_ENC_MAX_BUFS];	/* venc_vcu_info.venc_bs_va */
+-	u64 fb_va[VCU_ENC_MAX_BUFS];	/* venc_vcu_info.venc_fb_va */
+-	u32 bs_size[VCU_ENC_MAX_BUFS];
+-	u32 is_key_frm[VCU_ENC_MAX_BUFS];
+-	s32 read_idx;
+-	s32 write_idx;
+-	s32 count;
+-	s32 reserved;
+-};
+-
+-struct venc_vcu_info {
+-	u64 bs_dma;
+-	u64 bs_fd;
+-	u64 fb_dma[VCU_ENC_MAX_PLANES];
+-	u64 fb_fd[VCU_ENC_MAX_PLANES];
+-	u64 venc_bs_va;		/* the bitstream's handle */
+-	u64 venc_fb_va;		/* the frame's handle */
+-	u32 fb_num_planes;
+-	u32 index;
+-	u64 timestamp;
+-	u32 roimap;
+-	u32 reserved;
+ };
+ 
+ struct venc_vcu_vsi {
+ 	struct venc_vcu_config config;
+-	u32 sizeimage[VCU_ENC_MAX_PLANES];
+-	struct venc_vcu_ring list_free;
+-	struct venc_vcu_info venc;
++	u32 sizeimage[VCU_ENC_IN_PLANES];
+ };
+ 
+ /* ---- Instances ---- */
+@@ -190,12 +169,14 @@ struct venc_vcu_inst {
+ 	enum mtk_vcu_ipi_id ipi;
+ 
+ 	/* The daemon's instance, after AP_IPIMSG_ENC_INIT. */
+-	u32 vcu_inst_addr;
++	u64 vcu_inst_addr;
+ 	struct venc_vcu_vsi *vsi;
+ 
+ 	/* The request in flight. */
+ 	bool waiting;
+ 	s32 status;
++	u32 bs_size;
++	bool is_key_frm;
+ 
+ 	/* The daemon's power requests (it may nest them). */
+ 	unsigned int hw_users;
+@@ -289,13 +270,9 @@ static int venc_vcu_ipi_handler(void *data, unsigned int len, void *priv)
+ 			w->irq_status = inst->ctx->irq_status;
+ 		}
+ 		break;
+-	case VCU_IPIMSG_ENC_PUT_BUFFER:
+-		/* Its secure and GCE modes only. */
+-		break;
+ 	case VCU_IPIMSG_ENC_INIT_DONE:
+ 	case VCU_IPIMSG_ENC_SET_PARAM_DONE:
+ 	case VCU_IPIMSG_ENC_ENCODE_DONE:
+-	case VCU_IPIMSG_ENC_ENCODE_ACK:
+ 	case VCU_IPIMSG_ENC_DEINIT_DONE:
+ 		if (!inst->waiting) {
+ 			mtk_v4l2_venc_err(inst->ctx, "late answer %#x", msg->msg_id);
+@@ -316,6 +293,16 @@ static int venc_vcu_ipi_handler(void *data, unsigned int len, void *priv)
+ 			inst->vcu_inst_addr = vsi ? ack->vcu_inst_addr : 0;
+ 			if (!vsi)
+ 				inst->status = -EINVAL;
++		} else if (!msg->status && msg->msg_id == VCU_IPIMSG_ENC_ENCODE_DONE) {
++			struct venc_vcu_encode_ack *ack = data;
++
++			if (len >= sizeof(*ack) && ack->state != VCU_ENC_STATE_PART &&
++			    ack->state != VCU_ENC_STATE_ERROR) {
++				inst->bs_size = ack->bs_size;
++				inst->is_key_frm = !!ack->is_key_frm;
++			} else {
++				inst->status = -EINVAL;
++			}
+ 		}
+ 		inst->waiting = false;
+ 		ret = 0;
+@@ -331,13 +318,15 @@ static int venc_vcu_ipi_handler(void *data, unsigned int len, void *priv)
+ 
+ static int venc_vcu_register_ipis(struct platform_device *vcu)
+ {
+-	int id, ret = 0;
++	static const enum mtk_vcu_ipi_id ids[] = {
++		MTK_VCU_IPI_VENC_H264, MTK_VCU_IPI_VENC_VP8, MTK_VCU_IPI_VENC_H265,
++	};
++	int i, ret = 0;
+ 
+ 	mutex_lock(&venc_vcu_lock);
+ 	if (!venc_vcu_registered) {
+-		for (id = MTK_VCU_IPI_VENC_COMMON;
+-		     id <= MTK_VCU_IPI_VENC_H263 && !ret; id++)
+-			ret = mtk_vcu_ipi_register(vcu, id, venc_vcu_ipi_handler,
++		for (i = 0; i < ARRAY_SIZE(ids) && !ret; i++)
++			ret = mtk_vcu_ipi_register(vcu, ids[i], venc_vcu_ipi_handler,
+ 						   "venc", NULL);
+ 		venc_vcu_registered = !ret;
+ 	}
+@@ -374,10 +363,6 @@ static enum mtk_vcu_ipi_id venc_vcu_ipi_of(u32 fourcc)
+ 		return MTK_VCU_IPI_VENC_H265;
+ 	case V4L2_PIX_FMT_VP8:
+ 		return MTK_VCU_IPI_VENC_VP8;
+-	case V4L2_PIX_FMT_MPEG4:
+-		return MTK_VCU_IPI_VENC_MPEG4;
+-	case V4L2_PIX_FMT_H263:
+-		return MTK_VCU_IPI_VENC_H263;
+ 	default:
+ 		return MTK_VCU_IPI_INIT;
+ 	}
+@@ -425,7 +410,7 @@ static int venc_vcu_init(struct mtk_vcodec_enc_ctx *ctx)
+ 	}
+ 
+ 	ctx->drv_handle = inst;
+-	mtk_v4l2_venc_dbg(0, ctx, "%p4cc encoder instance %u (daemon %#x)",
++	mtk_v4l2_venc_dbg(0, ctx, "%p4cc encoder instance %u (daemon %#llx)",
+ 			  &fourcc, inst->id, inst->vcu_inst_addr);
+ 	return 0;
+ }
+@@ -450,6 +435,51 @@ static int venc_vcu_deinit(void *handle)
+ 	return ret;
+ }
+ 
++static u32 venc_vcu_h264_profile(u32 profile)
++{
++	switch (profile) {
++	case V4L2_MPEG_VIDEO_H264_PROFILE_BASELINE:
++	case V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE:
++		return 66;
++	case V4L2_MPEG_VIDEO_H264_PROFILE_MAIN:
++		return 77;
++	default:
++		return 100;
++	}
++}
++
++static u32 venc_vcu_h264_level(u32 level)
++{
++	switch (level) {
++	case V4L2_MPEG_VIDEO_H264_LEVEL_1_0:
++		return 10;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_1_1:
++		return 11;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_1_2:
++		return 12;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_1_3:
++		return 13;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_2_0:
++		return 20;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_2_1:
++		return 21;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_2_2:
++		return 22;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_3_0:
++		return 30;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_3_1:
++		return 31;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_3_2:
++		return 32;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_4_0:
++		return 40;
++	case V4L2_MPEG_VIDEO_H264_LEVEL_4_1:
++		return 41;
++	default:
++		return 42;
++	}
++}
++
+ static int venc_vcu_set_param(void *handle, enum venc_set_param_type type,
+ 			      struct venc_enc_param *in)
+ {
+@@ -475,9 +505,8 @@ static int venc_vcu_set_param(void *handle, enum venc_set_param_type type,
+ 		cfg->intra_period = in->intra_period;
+ 		cfg->framerate = in->frm_rate;
+ 		if (inst->ipi == MTK_VCU_IPI_VENC_H264) {
+-			/* The daemon takes the V4L2 values. */
+-			cfg->profile = in->h264_profile;
+-			cfg->level = in->h264_level;
++			cfg->profile = venc_vcu_h264_profile(in->h264_profile);
++			cfg->level = venc_vcu_h264_level(in->h264_level);
+ 		}
+ 		break;
+ 	case VENC_SET_PARAM_ADJUST_BITRATE:
+@@ -531,10 +560,9 @@ static struct vb2_buffer *venc_vcu_find_vb(struct vb2_queue *q, dma_addr_t dma)
+ 
+ /* Lends a plane of a vb2 buffer to the daemon for the next message. */
+ static int venc_vcu_lend(struct venc_vcu_inst *inst, struct vb2_buffer *vb,
+-			 unsigned int plane, s16 *cookie)
++			 unsigned int plane)
+ {
+ 	struct dma_buf *dbuf;
+-	u32 c;
+ 	int ret;
+ 
+ 	switch (vb->memory) {
+@@ -552,10 +580,8 @@ static int venc_vcu_lend(struct venc_vcu_inst *inst, struct vb2_buffer *vb,
+ 		return -EINVAL;
+ 	}
+ 	ret = mtk_vcu_buf_lend(inst->vcu, MTK_VCU_VENC, dbuf,
+-			       vb2_dma_contig_plane_dma_addr(vb, plane), &c);
++			       vb2_dma_contig_plane_dma_addr(vb, plane));
+ 	dma_buf_put(dbuf);
+-	if (!ret)
+-		*cookie = c;
+ 	return ret;
+ }
+ 
+@@ -566,15 +592,11 @@ static int venc_vcu_encode(void *handle, enum venc_start_opt opt,
+ {
+ 	struct venc_vcu_inst *inst = handle;
+ 	struct mtk_vcodec_enc_ctx *ctx = inst->ctx;
+-	struct venc_vcu_vsi *vsi = inst->vsi;
+-	struct venc_vcu_ring *ring = &vsi->list_free;
+ 	struct venc_vcu_ap_encode msg = {
+ 		.msg_id = AP_IPIMSG_ENC_ENCODE,
+ 		.vcu_inst_addr = inst->vcu_inst_addr,
+ 	};
+-	struct vb2_buffer *bs_vb, *fb_vb = NULL;
+-	u64 bs_handle;
+-	bool found = false;
++	struct vb2_buffer *bs_vb, *fb_vb;
+ 	unsigned int i;
+ 	int ret;
+ 
+@@ -582,16 +604,12 @@ static int venc_vcu_encode(void *handle, enum venc_start_opt opt,
+ 	bs_vb = venc_vcu_find_vb(v4l2_m2m_get_dst_vq(ctx->m2m_ctx), bs_buf->dma_addr);
+ 	if (!bs_vb)
+ 		return -EINVAL;
+-	bs_handle = bs_vb->index + 1;
+ 
+ 	msg.bs_addr = bs_buf->dma_addr;
+ 	msg.bs_size = bs_buf->size;
+-	ret = venc_vcu_lend(inst, bs_vb, 0, &msg.bs_fd);
++	ret = venc_vcu_lend(inst, bs_vb, 0);
+ 	if (ret)
+ 		goto out;
+-	vsi->venc.venc_bs_va = bs_handle;
+-	vsi->venc.venc_fb_va = 0;
+-	vsi->venc.roimap = 0;
+ 
+ 	switch (opt) {
+ 	case VENC_START_OPT_ENCODE_SEQUENCE_HEADER:
+@@ -609,7 +627,7 @@ static int venc_vcu_encode(void *handle, enum venc_start_opt opt,
+ 		/*
+ 		 * A plane may start inside its dma-buf (data_offset), as when
+ 		 * both planes of NV12M share one buffer (Android's V4L2 Codec2
+-		 * encoder): the daemon takes the plane's address and the offset.
++		 * encoder): the daemon only sees the image's address.
+ 		 */
+ 		for (i = 0; i < fb_vb->num_planes && !ret; i++) {
+ 			u32 offset = fb_vb->planes[i].data_offset;
+@@ -620,13 +638,10 @@ static int venc_vcu_encode(void *handle, enum venc_start_opt opt,
+ 			}
+ 			msg.input_addr[i] = frm_buf->fb_addr[i].dma_addr + offset;
+ 			msg.input_size[i] = frm_buf->fb_addr[i].size - offset;
+-			msg.data_offset[i] = offset;
+-			ret = venc_vcu_lend(inst, fb_vb, i, &msg.input_fd[i]);
++			ret = venc_vcu_lend(inst, fb_vb, i);
+ 		}
+ 		if (ret)
+ 			goto out;
+-		vsi->venc.venc_fb_va = fb_vb->index + 1;
+-		vsi->venc.timestamp = fb_vb->timestamp;
+ 		break;
+ 	default:
+ 		ret = -EINVAL;
+@@ -639,28 +654,8 @@ static int venc_vcu_encode(void *handle, enum venc_start_opt opt,
+ 	if (ret)
+ 		goto out;
+ 
+-	/* The daemon has finished with what it gives back here. */
+-	while (READ_ONCE(ring->count) > 0) {
+-		s32 r = READ_ONCE(ring->read_idx);
+-
+-		if (r < 0 || r >= VCU_ENC_MAX_BUFS)
+-			break;
+-		if (ring->bs_va[r] == bs_handle) {
+-			result->bs_size = ring->bs_size[r];
+-			result->is_key_frm = !!ring->is_key_frm[r];
+-			found = true;
+-		} else {
+-			mtk_v4l2_venc_err(ctx, "unexpected buffer %llu/%llu back",
+-					  ring->bs_va[r], ring->fb_va[r]);
+-		}
+-		ring->read_idx = (r + 1) % VCU_ENC_MAX_BUFS;
+-		ring->count--;
+-	}
+-	if (!found) {
+-		mtk_v4l2_venc_err(ctx, "the daemon kept the bitstream (mode %u)",
+-				  msg.bs_mode);
+-		ret = -EINVAL;
+-	}
++	result->bs_size = inst->bs_size;
++	result->is_key_frm = inst->is_key_frm;
+ 	mtk_v4l2_venc_dbg(2, ctx, "mode %u: %u bytes%s", msg.bs_mode,
+ 			  result->bs_size, result->is_key_frm ? ", key frame" : "");
+ out:
+diff --git a/drivers/media/platform/mediatek/vcu/Kconfig b/drivers/media/platform/mediatek/vcu/Kconfig
+index 37a175f..fd5c8ba 100644
+--- a/drivers/media/platform/mediatek/vcu/Kconfig
++++ b/drivers/media/platform/mediatek/vcu/Kconfig
+@@ -3,14 +3,12 @@
+ config VIDEO_MEDIATEK_VCU
+ 	tristate "MediaTek Video Communication Unit (vpud)"
+ 	depends on ARCH_MEDIATEK || COMPILE_TEST
+-	depends on MTK_CMDQ
+ 	depends on MTK_IOMMU || COMPILE_TEST
+ 	help
+-	  On Android BSPs of MediaTek MT8167, MT8168 and MT8365-class SoCs
++	  On MediaTek MT8167, MT8168 and MT8365-class SoCs
+ 	  the video codec firmware is a userspace daemon (vpud) instead of
+ 	  a VPU or SCP microcontroller. This driver serves the daemon on
+-	  /dev/vcu, runs the GCE command buffers it builds, and gives the
+-	  video codec drivers an IPI interface to it.
++	  /dev/vcu and gives the video codec drivers an IPI interface to it.
+ 
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called mtk-vcu.
+diff --git a/drivers/media/platform/mediatek/vcu/mtk_vcu.c b/drivers/media/platform/mediatek/vcu/mtk_vcu.c
+index 03add3d..864b7de 100644
+--- a/drivers/media/platform/mediatek/vcu/mtk_vcu.c
++++ b/drivers/media/platform/mediatek/vcu/mtk_vcu.c
+@@ -2,28 +2,26 @@
+ /*
+  * MediaTek Video Communication Unit (VCU)
+  *
+- * On the Android BSPs of MT8167/MT8168/MT8365-class SoCs the video codec
+- * "firmware" is a userspace daemon, vpud, instead of a microcontroller (VPU
+- * on MT8173, SCP on MT8183). The kernel's codec drivers exchange the same
+- * kind of IPI messages with it as with a VPU or SCP, and the daemon programs
+- * the codec registers itself, directly or through GCE command buffers that
+- * the kernel checks and runs.
++ * On MT8167/MT8168/MT8365-class SoCs the video codec "firmware" is a
++ * userspace daemon, vpud, instead of a microcontroller (VPU on MT8173, SCP
++ * on MT8183). The kernel's codec drivers exchange the same kind of IPI
++ * messages with it as with a VPU or SCP, and the daemon programs the codec
++ * registers itself, through its own mapping of them.
+  *
+  * This driver serves that daemon on /dev/vcu and gives the codec drivers the
+  * IPI interface of mtk_vcu.h. The daemon is a prebuilt binary, so its
+  * interface (the ioctls, the mmap offsets and the structures below) is kept
+- * exactly as the BSP's 4.14 kernel had it, in this file only. Everything
+- * behind it uses the kernel's own frameworks: the DMA API (and so the
+- * MediaTek IOMMU) for memory, the GCE mailbox and its CMDQ helpers for the
+- * command buffers.
++ * exactly as MediaTek's out-of-tree driver for its Linux (Genio 350) release
++ * has it, in this file only. The 32-bit daemon of the Android BSPs speaks an
++ * older version of the interface and does not work with this driver.
++ * Everything behind the interface uses the kernel's own frameworks: the DMA
++ * API (and so the MediaTek IOMMU) for memory, dma-bufs for the buffers.
+  */
+ 
+-#include <linux/compat.h>
+ #include <linux/dma-buf.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/freezer.h>
+ #include <linux/fs.h>
+-#include <linux/mailbox_controller.h>
+ #include <linux/miscdevice.h>
+ #include <linux/mm.h>
+ #include <linux/module.h>
+@@ -33,20 +31,16 @@
+ #include <linux/platform_device.h>
+ #include <linux/sched.h>
+ #include <linux/slab.h>
+-#include <linux/soc/mediatek/mtk-cmdq.h>
+-#include <linux/mailbox/mtk-cmdq-mailbox.h>
+ #include <linux/uaccess.h>
+ #include <linux/vmalloc.h>
+ #include <linux/wait.h>
+-#include <linux/workqueue.h>
+ 
+ #include "mtk_vcu.h"
+ 
+-/* ---- The daemon's interface (vpud, BSP include/uapi/linux/mtk_vcu_controls.h) ---- */
++/* ---- The daemon's interface (vpud, include/uapi/linux/mtk_vcu_controls.h) ---- */
+ 
+-#define VCU_SHARE_BUF_SIZE	64
++#define VCU_SHARE_BUF_SIZE	48
+ #define VCU_LOG_INFO_SIZE	1024
+-#define VCU_GCE_CMD_MAX		1024
+ #define VCU_FW_VER_LEN		16
+ 
+ struct vcu_share_obj {
+@@ -56,36 +50,24 @@ struct vcu_share_obj {
+ };
+ 
+ /*
+- * @iova: device address, @len: size, @pa: physical address (GCE buffers),
+- * @va: an opaque cookie for the daemon (it never dereferences it).
++ * @iova: device address, @len: size, @va: an opaque cookie for the daemon
++ * (it never dereferences it).
+  */
+ struct vcu_mem_obj {
+-	__u32 iova;
+-	__u32 len;
+-	__u64 pa;
++	__u64 iova;
++	__u64 len;
+ 	__u64 va;
+ };
+ 
+-struct vcu_gce_cmds {
+-	__u8 cmd[VCU_GCE_CMD_MAX];
+-	__u64 addr[VCU_GCE_CMD_MAX];
+-	__u64 data[VCU_GCE_CMD_MAX];
+-	__u32 mask[VCU_GCE_CMD_MAX];
+-	__u32 cmd_cnt;
+-};
+-
+-/* @codec_type: 1 for the decoder, 0 for the encoder. */
+-struct vcu_gce_cmdq_obj {
+-	__u64 cmds_user_ptr;
+-	__u64 gce_handle;
+-	__u32 flush_order;
+-	__u32 codec_type;
+-};
+-
+-struct vcu_gce_obj {
+-	__u64 gce_handle;
+-	__u32 flush_order;
+-	__u32 codec_type;
++/*
++ * How the next mmaps of the open file are meant: @map_buf 1, the offsets are
++ * device addresses of buffers, 0, they are the windows below; @map_type 1
++ * asks for a cacheable mapping (which needs no more than a hint).
++ */
++struct vcu_map_obj {
++	__u64 map_buf;
++	__u64 map_type;
++	__u64 reserved;
+ };
+ 
+ struct vcu_log_obj {
+@@ -100,79 +82,36 @@ struct vcu_run_obj {
+ 	__u32 enc_capability;
+ };
+ 
+-enum vcu_gce_cmd_id {
+-	VCU_GCE_READ = 0,	/* read a register */
+-	VCU_GCE_WRITE,		/* write a register (masked) */
+-	VCU_GCE_POLL_REG,	/* poll a register for a value */
+-	VCU_GCE_WAIT_EVENT,	/* wait for a codec event and clear it */
+-	VCU_GCE_MEM_MV,		/* copy a word between physical addresses */
+-};
+-
+-/* Index of the events in VCU_GCE_WAIT_EVENT (and mediatek,gce-events). */
+-#define VCU_GCE_EVENT_MAX	32
+-
+-/*
+- * All the structures have the same layout for 32-bit and 64-bit daemons
+- * (the 64-bit members are naturally aligned on both), so the compat ioctls
+- * are the native ones (the stock vpud is 32-bit).
+- */
+ #define VCU_SET_OBJECT		_IOW('v', 0, struct vcu_share_obj)
+ #define VCU_MVA_ALLOCATION	_IOWR('v', 1, struct vcu_mem_obj)
+ #define VCU_MVA_FREE		_IOWR('v', 2, struct vcu_mem_obj)
+ #define VCU_CACHE_FLUSH_ALL	_IOWR('v', 3, struct vcu_mem_obj)
+-#define VCU_CACHE_FLUSH_BUFF	_IOWR('v', 4, struct vcu_mem_obj)
+-#define VCU_CACHE_INVALIDATE_BUFF _IOWR('v', 5, struct vcu_mem_obj)
+-#define VCU_PA_ALLOCATION	_IOWR('v', 6, struct vcu_mem_obj)
+-#define VCU_PA_FREE		_IOWR('v', 7, struct vcu_mem_obj)
+-#define VCU_GCE_SET_CMD_FLUSH	_IOW('v', 8, struct vcu_gce_cmdq_obj)
+-#define VCU_GCE_WAIT_CALLBACK	_IOW('v', 9, struct vcu_gce_obj)
+-#define VCU_GET_OBJECT		_IOWR('v', 10, struct vcu_share_obj)
+-#define VCU_GET_LOG_OBJECT	_IOW('v', 11, struct vcu_log_obj)
++#define VCU_GET_OBJECT		_IOWR('v', 4, struct vcu_share_obj)
++#define VCU_GET_LOG_OBJECT	_IOW('v', 5, struct vcu_log_obj)
++#define VCU_MVA_MAP_CACHE	_IOWR('v', 6, struct vcu_mem_obj)
++#define VCU_SET_MMAP_TYPE	_IOW('v', 8, struct vcu_map_obj)
+ 
+ /*
+- * Not in the BSP: the codec buffers. The BSP kernel installed the buffers'
+- * ION fds into the daemon's file table from the codec driver's context; here
+- * the codec driver puts a cookie where the daemon expects the fd, and the
+- * daemon's ION calls (a small library, device/amazon/onyx/vcu-ion-shim)
+- * exchange it for a dma-buf fd and the buffer's device address with this
+- * ioctl, in the daemon's own context. The encoder's messages hold fds in 16
+- * bits, so cookies are positive 16-bit values the daemon's fds do not reach
+- * (VCU_BUF_COOKIE plus a 14-bit counter; it keeps a few dozen fds open).
+- */
+-struct vcu_buffer_obj {
+-	__u32 cookie;		/* in */
+-	__s32 fd;		/* out: O_CLOEXEC dma-buf fd */
+-	__u64 iova;		/* out: device address */
+-	__u64 size;		/* out: dma-buf size */
+-};
+-
+-#define VCU_GET_BUFFER		_IOWR('v', 64, struct vcu_buffer_obj)
+-#define VCU_BUF_COOKIE		0x4000U
+-#define VCU_BUF_COOKIE_MASK	0x3fffU
+-
+-/*
+- * mmap offsets: the codec register windows (the reg entries, in order), the
+- * shared memory (where the daemon keeps the codec instances the kernel reads
+- * through mtk_vcu_mapping_dm_addr()), the buffers of VCU_MVA_ALLOCATION by
+- * device address, and the page of the last VCU_PA_ALLOCATION by physical
+- * address.
++ * mmap offsets: the codec register windows (the reg entries, in order) and
++ * the shared memory. The daemon moves the writable data of its codec library
++ * there, and so the codec instances the kernel reads through
++ * mtk_vcu_mapping_dm_addr(): it copies the data through the first window and
++ * then maps the second one over the original. Buffers are mapped by their
++ * device address (see struct vcu_map_obj).
+  */
+ #define VCU_MAP_REG_VDEC	0x70000000UL
+ #define VCU_MAP_REG_VENC	0x71000000UL
+ #define VCU_MAP_REG_VENC_LT	0x72000000UL
+-#define VCU_SHMEM_SIZE		0x150000UL
++#define VCU_SHMEM_SIZE		SZ_2M
+ #define VCU_MAP_SHMEM_ALLOC	0x80000000UL
+ #define VCU_MAP_SHMEM_COMMIT	0x88000000UL
+-#define VCU_MAP_MM		0x90000000UL
+-#define VCU_MAP_MM_CACHEABLE	0x190000000UL
+-#define VCU_MAP_MM_END		0x290000000UL
+ 
+ #define VCU_MVA_MAX_SIZE	SZ_128M
+ #define VCU_MVA_MAX_COUNT	512
+ 
+ /* ---- Driver state ---- */
+ 
+-#define VCU_IPI_TIMEOUT		msecs_to_jiffies(40000)
++#define VCU_IPI_TIMEOUT		msecs_to_jiffies(4000)
+ #define VCU_REG_NUM		3
+ 
+ static const unsigned long vcu_map_reg[VCU_REG_NUM] = {
+@@ -185,7 +124,7 @@ struct mtk_vcu_ipi_desc {
+ 	void *priv;
+ };
+ 
+-/* One per codec: a message channel to the daemon and a GCE thread. */
++/* One per codec: a message channel to the daemon. */
+ struct mtk_vcu_chan {
+ 	struct mtk_vcu *vcu;
+ 	enum mtk_vcu_codec codec;
+@@ -201,16 +140,6 @@ struct mtk_vcu_chan {
+ 
+ 	void (*abort)(void *priv);
+ 	void *abort_priv;
+-
+-	struct cmdq_client *gce;
+-	u8 gce_shift_pa;
+-	struct mutex gce_lock;
+-	unsigned int gce_jobs;	/* submitted, not yet finished */
+-	atomic_t gce_done;	/* finished, not yet waited for */
+-	wait_queue_head_t gce_wq;
+-	void (*prepare)(void *priv);
+-	void (*unprepare)(void *priv);
+-	void *hook_priv;
+ };
+ 
+ struct mtk_vcu {
+@@ -233,8 +162,6 @@ struct mtk_vcu {
+ 	unsigned long shmem_uaddr;	/* the daemon's commit mapping */
+ 
+ 	struct mtk_vcu_chan chan[MTK_VCU_CODEC_MAX];
+-	struct device *gce_dev;		/* the GCE, for VCU_PA_ALLOCATION */
+-	int gce_event[VCU_GCE_EVENT_MAX];
+ 
+ 	struct vcu_log_obj *log;
+ 	bool log_pending;
+@@ -242,14 +169,12 @@ struct mtk_vcu {
+ 
+ 	struct mutex lent_lock;
+ 	struct list_head lent;		/* struct mtk_vcu_lent */
+-	u32 next_cookie;
+ };
+ 
+ /* A codec buffer lent to the daemon (mtk_vcu_buf_lend()). */
+ struct mtk_vcu_lent {
+ 	struct list_head list;
+ 	enum mtk_vcu_codec codec;
+-	u32 cookie;
+ 	struct dma_buf *dbuf;
+ 	dma_addr_t iova;
+ };
+@@ -267,21 +192,20 @@ struct mtk_vcu_file {
+ 	struct mutex lock;
+ 	struct list_head mva;		/* VCU_MVA_ALLOCATION */
+ 	unsigned int mva_count;
+-	struct list_head pa;		/* VCU_PA_ALLOCATION */
+-	phys_addr_t map_pa;		/* to map on the next mmap, or 0 */
+-	bool map_pa_pending;
+-};
+-
+-struct mtk_vcu_gce_job {
+-	struct mtk_vcu_chan *chan;
+-	struct cmdq_pkt pkt;
+-	struct work_struct work;
+-	int sta;
++	bool map_buf;			/* VCU_SET_MMAP_TYPE */
+ };
+ 
+ static enum mtk_vcu_codec mtk_vcu_ipi_codec(int id)
+ {
+-	return id < MTK_VCU_IPI_VENC_COMMON ? MTK_VCU_VDEC : MTK_VCU_VENC;
++	switch (id) {
++	case MTK_VCU_IPI_VENC_H264:
++	case MTK_VCU_IPI_VENC_VP8:
++	case MTK_VCU_IPI_VENC_H265:
++	case MTK_VCU_IPI_VENC_HYBRID_H264:
++		return MTK_VCU_VENC;
++	default:
++		return MTK_VCU_VDEC;
++	}
+ }
+ 
+ static u64 mtk_vcu_cookie(void *va)
+@@ -398,14 +322,14 @@ int mtk_vcu_ipi_send(struct platform_device *pdev, enum mtk_vcu_ipi_id id,
+ EXPORT_SYMBOL_GPL(mtk_vcu_ipi_send);
+ 
+ /* The daemon passes addresses in its commit mapping of the shared memory. */
+-void *mtk_vcu_mapping_dm_addr(struct platform_device *pdev, u32 daemon_addr)
++void *mtk_vcu_mapping_dm_addr(struct platform_device *pdev, u64 daemon_addr)
+ {
+ 	struct mtk_vcu *vcu = platform_get_drvdata(pdev);
+ 	unsigned long base = READ_ONCE(vcu->shmem_uaddr);
+-	unsigned long off = (unsigned long)daemon_addr - base;
++	u64 off = daemon_addr - base;
+ 
+ 	if (!daemon_addr || !base || off >= VCU_SHMEM_SIZE) {
+-		dev_dbg(vcu->dev, "bad daemon address %#x\n", daemon_addr);
++		dev_dbg(vcu->dev, "bad daemon address %#llx\n", daemon_addr);
+ 		return NULL;
+ 	}
+ 	return vcu->shmem + off;
+@@ -457,42 +381,8 @@ void mtk_vcu_set_abort_handler(struct platform_device *pdev,
+ }
+ EXPORT_SYMBOL_GPL(mtk_vcu_set_abort_handler);
+ 
+-void mtk_vcu_set_gce_hooks(struct platform_device *pdev,
+-			   enum mtk_vcu_codec codec,
+-			   void (*prepare)(void *priv),
+-			   void (*unprepare)(void *priv), void *priv)
+-{
+-	struct mtk_vcu *vcu = platform_get_drvdata(pdev);
+-	struct mtk_vcu_chan *chan = &vcu->chan[codec];
+-
+-	mutex_lock(&chan->gce_lock);
+-	chan->prepare = prepare;
+-	chan->unprepare = unprepare;
+-	chan->hook_priv = priv;
+-	mutex_unlock(&chan->gce_lock);
+-}
+-EXPORT_SYMBOL_GPL(mtk_vcu_set_gce_hooks);
+-
+-/* A cookie no lent buffer holds (they are few: those of one message each). */
+-static u32 mtk_vcu_next_cookie(struct mtk_vcu *vcu)
+-{
+-	struct mtk_vcu_lent *lent;
+-	u32 cookie;
+-	bool used;
+-
+-	lockdep_assert_held(&vcu->lent_lock);
+-	do {
+-		vcu->next_cookie = (vcu->next_cookie + 1) & VCU_BUF_COOKIE_MASK;
+-		cookie = VCU_BUF_COOKIE | vcu->next_cookie;
+-		used = false;
+-		list_for_each_entry(lent, &vcu->lent, list)
+-			used |= lent->cookie == cookie;
+-	} while (used);
+-	return cookie;
+-}
+-
+ int mtk_vcu_buf_lend(struct platform_device *pdev, enum mtk_vcu_codec codec,
+-		     struct dma_buf *dbuf, dma_addr_t iova, u32 *cookie)
++		     struct dma_buf *dbuf, dma_addr_t iova)
+ {
+ 	struct mtk_vcu *vcu = platform_get_drvdata(pdev);
+ 	struct mtk_vcu_lent *lent;
+@@ -508,11 +398,9 @@ int mtk_vcu_buf_lend(struct platform_device *pdev, enum mtk_vcu_codec codec,
+ 	lent->codec = codec;
+ 
+ 	mutex_lock(&vcu->lent_lock);
+-	lent->cookie = mtk_vcu_next_cookie(vcu);
+ 	list_add_tail(&lent->list, &vcu->lent);
+ 	mutex_unlock(&vcu->lent_lock);
+ 
+-	*cookie = lent->cookie;
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(mtk_vcu_buf_lend);
+@@ -559,7 +447,6 @@ static void mtk_vcu_abort(struct mtk_vcu *vcu)
+ 		spin_unlock(&chan->msg_lock);
+ 		wake_up_all(&chan->get_wq);
+ 		wake_up_all(&chan->ack_wq);
+-		wake_up_all(&chan->gce_wq);
+ 		if (chan->abort)
+ 			chan->abort(chan->abort_priv);
+ 	}
+@@ -674,46 +561,6 @@ static int mtk_vcu_get_log(struct mtk_vcu *vcu, void __user *arg)
+ 	return 0;
+ }
+ 
+-/* The daemon exchanges a cookie for a lent buffer's dma-buf fd. */
+-static int mtk_vcu_get_buffer(struct mtk_vcu *vcu, void __user *arg)
+-{
+-	struct vcu_buffer_obj obj;
+-	struct mtk_vcu_lent *lent;
+-	struct dma_buf *dbuf = NULL;
+-	int fd;
+-
+-	if (copy_from_user(&obj, arg, sizeof(obj)))
+-		return -EFAULT;
+-
+-	mutex_lock(&vcu->lent_lock);
+-	list_for_each_entry(lent, &vcu->lent, list) {
+-		if (lent->cookie == obj.cookie) {
+-			dbuf = lent->dbuf;
+-			get_dma_buf(dbuf);
+-			obj.iova = lent->iova;
+-			obj.size = dbuf->size;
+-			break;
+-		}
+-	}
+-	mutex_unlock(&vcu->lent_lock);
+-	if (!dbuf) {
+-		dev_dbg(vcu->dev, "no buffer %#x\n", obj.cookie);
+-		return -ENOENT;
+-	}
+-
+-	fd = dma_buf_fd(dbuf, O_CLOEXEC);
+-	if (fd < 0) {
+-		dma_buf_put(dbuf);
+-		return fd;
+-	}
+-	obj.fd = fd;
+-	if (copy_to_user(arg, &obj, sizeof(obj))) {
+-		/* The fd is installed; the daemon closes what it does not know. */
+-		return -EFAULT;
+-	}
+-	return 0;
+-}
+-
+ /* ---- Memory ---- */
+ 
+ static int mtk_vcu_mva_alloc(struct mtk_vcu_file *f, struct vcu_mem_obj *mem)
+@@ -748,12 +595,12 @@ static int mtk_vcu_mva_alloc(struct mtk_vcu_file *f, struct vcu_mem_obj *mem)
+ 	mutex_unlock(&f->lock);
+ 
+ 	mem->iova = buf->dma;
+-	mem->pa = 0;
+ 	mem->va = mtk_vcu_cookie(buf->va);
++	dev_dbg(vcu->dev, "alloc %#llx len %#llx\n", mem->iova, mem->len);
+ 	return 0;
+ }
+ 
+-static struct mtk_vcu_buf *mtk_vcu_find_mva(struct mtk_vcu_file *f, u32 iova)
++static struct mtk_vcu_buf *mtk_vcu_find_mva(struct mtk_vcu_file *f, u64 iova)
+ {
+ 	struct mtk_vcu_buf *buf;
+ 
+@@ -772,13 +619,14 @@ static int mtk_vcu_mva_free(struct mtk_vcu_file *f, struct vcu_mem_obj *mem)
+ 	buf = mtk_vcu_find_mva(f, mem->iova);
+ 	if (!buf || mem->va != mtk_vcu_cookie(buf->va)) {
+ 		mutex_unlock(&f->lock);
+-		dev_info(f->vcu->dev, "cannot free iova %#x len %#x\n",
++		dev_info(f->vcu->dev, "cannot free iova %#llx len %#llx\n",
+ 			 mem->iova, mem->len);
+ 		return -EINVAL;
+ 	}
+ 	list_del(&buf->list);
+ 	f->mva_count--;
+ 	mutex_unlock(&f->lock);
++	dev_dbg(f->vcu->dev, "free %#llx len %#llx\n", mem->iova, mem->len);
+ 
+ 	dma_free_coherent(f->vcu->dev, buf->size, buf->va, buf->dma);
+ 	kfree(buf);
+@@ -786,77 +634,66 @@ static int mtk_vcu_mva_free(struct mtk_vcu_file *f, struct vcu_mem_obj *mem)
+ 	return 0;
+ }
+ 
+-/* A page for GCE command data, which the GCE reads by physical address. */
+-static int mtk_vcu_pa_alloc(struct mtk_vcu_file *f, struct vcu_mem_obj *mem)
++static void mtk_vcu_free_all(struct mtk_vcu_file *f)
+ {
+-	struct device *gce = f->vcu->gce_dev;
+-	struct mtk_vcu_buf *buf;
++	struct mtk_vcu_buf *buf, *tmp;
+ 
+-	buf = kzalloc(sizeof(*buf), GFP_KERNEL);
+-	if (!buf)
+-		return -ENOMEM;
+-	buf->size = PAGE_SIZE;
+-	buf->va = dma_alloc_coherent(gce, buf->size, &buf->dma, GFP_KERNEL);
+-	if (!buf->va) {
++	list_for_each_entry_safe(buf, tmp, &f->mva, list) {
++		dma_free_coherent(f->vcu->dev, buf->size, buf->va, buf->dma);
+ 		kfree(buf);
+-		return -ENOMEM;
+ 	}
+-
+-	mutex_lock(&f->lock);
+-	list_add_tail(&buf->list, &f->pa);
+-	f->map_pa = buf->dma;
+-	f->map_pa_pending = true;
+-	mutex_unlock(&f->lock);
+-
+-	mem->iova = 0;
+-	mem->pa = buf->dma;
+-	mem->va = mtk_vcu_cookie(buf->va);
+-	return 0;
+ }
+ 
+-static struct mtk_vcu_buf *mtk_vcu_find_pa(struct mtk_vcu_file *f, u64 addr,
+-					   u64 len)
+-{
+-	struct mtk_vcu_buf *buf;
+-
+-	lockdep_assert_held(&f->lock);
+-	list_for_each_entry(buf, &f->pa, list)
+-		if (addr >= buf->dma && addr + len <= buf->dma + buf->size)
+-			return buf;
+-	return NULL;
+-}
+-
+-static int mtk_vcu_pa_free(struct mtk_vcu_file *f, struct vcu_mem_obj *mem)
++/* A buffer of the daemon's own, by its device address. */
++static int mtk_vcu_mmap_mva(struct mtk_vcu_file *f, struct vm_area_struct *vma,
++			    u64 iova, unsigned long len)
+ {
+ 	struct mtk_vcu_buf *buf;
++	int ret = -ENOENT;
+ 
+ 	mutex_lock(&f->lock);
+-	buf = mtk_vcu_find_pa(f, mem->pa, 1);
+-	if (!buf || buf->dma != mem->pa) {
+-		mutex_unlock(&f->lock);
+-		return -EINVAL;
++	buf = mtk_vcu_find_mva(f, iova);
++	if (buf) {
++		ret = -EINVAL;
++		if (len <= buf->size) {
++			vma->vm_pgoff = 0;
++			ret = dma_mmap_coherent(f->vcu->dev, vma, buf->va,
++						buf->dma, buf->size);
++		}
+ 	}
+-	list_del(&buf->list);
+ 	mutex_unlock(&f->lock);
+-
+-	dma_free_coherent(f->vcu->gce_dev, buf->size, buf->va, buf->dma);
+-	kfree(buf);
+-	memset(mem, 0, sizeof(*mem));
+-	return 0;
++	return ret;
+ }
+ 
+-static void mtk_vcu_free_all(struct mtk_vcu_file *f)
++/*
++ * A codec buffer lent to the daemon. The mapping holds the dma-buf, and so
++ * its device address, for as long as the daemon keeps it: it finds its
++ * mappings again by that address.
++ */
++static int mtk_vcu_mmap_lent(struct mtk_vcu *vcu, struct vm_area_struct *vma,
++			     u64 iova, unsigned long len)
+ {
+-	struct mtk_vcu_buf *buf, *tmp;
++	struct mtk_vcu_lent *lent;
++	struct dma_buf *dbuf = NULL;
++	u64 off;
++	int ret;
+ 
+-	list_for_each_entry_safe(buf, tmp, &f->mva, list) {
+-		dma_free_coherent(f->vcu->dev, buf->size, buf->va, buf->dma);
+-		kfree(buf);
+-	}
+-	list_for_each_entry_safe(buf, tmp, &f->pa, list) {
+-		dma_free_coherent(f->vcu->gce_dev, buf->size, buf->va, buf->dma);
+-		kfree(buf);
++	mutex_lock(&vcu->lent_lock);
++	list_for_each_entry(lent, &vcu->lent, list) {
++		off = iova - lent->iova;
++		if (iova >= lent->iova && off < lent->dbuf->size &&
++		    len <= PAGE_ALIGN(lent->dbuf->size) - off) {
++			dbuf = lent->dbuf;
++			get_dma_buf(dbuf);
++			break;
++		}
+ 	}
++	mutex_unlock(&vcu->lent_lock);
++	if (!dbuf)
++		return -ENOENT;
++	ret = dma_buf_mmap(dbuf, vma, off >> PAGE_SHIFT);
++	dma_buf_put(dbuf);
++	return ret;
+ }
+ 
+ static int mtk_vcu_mmap(struct file *file, struct vm_area_struct *vma)
+@@ -865,26 +702,15 @@ static int mtk_vcu_mmap(struct file *file, struct vm_area_struct *vma)
+ 	struct mtk_vcu *vcu = f->vcu;
+ 	unsigned long len = vma->vm_end - vma->vm_start;
+ 	u64 off = (u64)vma->vm_pgoff << PAGE_SHIFT;
+-	struct mtk_vcu_buf *buf;
+ 	int i, ret;
+ 
+-	/* Right after VCU_PA_ALLOCATION, the offset is that page's address. */
+-	mutex_lock(&f->lock);
+-	if (f->map_pa_pending) {
+-		f->map_pa_pending = false;
+-		buf = mtk_vcu_find_pa(f, off, len);
+-		if (!buf || off != buf->dma) {
+-			mutex_unlock(&f->lock);
+-			dev_info(vcu->dev, "cannot map pa %#llx\n", off);
+-			return -EINVAL;
+-		}
+-		vma->vm_pgoff = 0;
+-		ret = dma_mmap_coherent(vcu->gce_dev, vma, buf->va, buf->dma,
+-					buf->size);
+-		mutex_unlock(&f->lock);
+-		return ret;
++	if (READ_ONCE(f->map_buf)) {
++		ret = mtk_vcu_mmap_mva(f, vma, off, len);
++		if (ret == -ENOENT)
++			ret = mtk_vcu_mmap_lent(vcu, vma, off, len);
++		if (ret != -ENOENT)
++			return ret;
+ 	}
+-	mutex_unlock(&f->lock);
+ 
+ 	for (i = 0; i < VCU_REG_NUM; i++) {
+ 		if (off == vcu_map_reg[i] && len <= resource_size(vcu->reg[i])) {
+@@ -895,230 +721,26 @@ static int mtk_vcu_mmap(struct file *file, struct vm_area_struct *vma)
+ 	}
+ 
+ 	/* Both windows map the whole shared memory from its start. */
+-	if (off >= VCU_MAP_SHMEM_ALLOC && off + len <= VCU_MAP_SHMEM_COMMIT &&
+-	    off + len <= VCU_MAP_SHMEM_ALLOC + VCU_SHMEM_SIZE)
++	if (off == VCU_MAP_SHMEM_ALLOC && len <= VCU_SHMEM_SIZE)
+ 		return remap_vmalloc_range(vma, vcu->shmem, 0);
+-	if (off >= VCU_MAP_SHMEM_COMMIT &&
+-	    off + len <= VCU_MAP_SHMEM_COMMIT + VCU_SHMEM_SIZE) {
++	if (off == VCU_MAP_SHMEM_COMMIT && len <= VCU_SHMEM_SIZE) {
+ 		ret = remap_vmalloc_range(vma, vcu->shmem, 0);
+ 		if (!ret)
+ 			WRITE_ONCE(vcu->shmem_uaddr, vma->vm_start);
+ 		return ret;
+ 	}
+ 
+-	if (off >= VCU_MAP_MM && off < VCU_MAP_MM_END) {
+-		u64 iova = off - (off >= VCU_MAP_MM_CACHEABLE ?
+-				  VCU_MAP_MM_CACHEABLE : VCU_MAP_MM);
+-
+-		mutex_lock(&f->lock);
+-		buf = mtk_vcu_find_mva(f, iova);
+-		if (!buf || len > buf->size) {
+-			mutex_unlock(&f->lock);
+-			return -EINVAL;
+-		}
+-		vma->vm_pgoff = 0;
+-		ret = dma_mmap_coherent(vcu->dev, vma, buf->va, buf->dma,
+-					buf->size);
+-		mutex_unlock(&f->lock);
+-		return ret;
+-	}
+-
+ 	dev_dbg(vcu->dev, "bad mmap offset %#llx len %#lx\n", off, len);
+ 	return -EINVAL;
+ }
+ 
+-/* ---- GCE command buffers ---- */
+-
+-static bool mtk_vcu_in_regs(struct mtk_vcu *vcu, u64 addr)
+-{
+-	int i;
+-
+-	for (i = 0; i < VCU_REG_NUM; i++)
+-		if (addr >= vcu->reg[i]->start && addr + 4 <= vcu->reg[i]->end + 1)
+-			return true;
+-	return false;
+-}
+-
+-static int mtk_vcu_gce_cmd(struct mtk_vcu_file *f, struct cmdq_pkt *pkt,
+-			   u8 cmd, u64 addr, u64 data, u32 mask)
+-{
+-	struct mtk_vcu *vcu = f->vcu;
+-	int ret;
+-
+-	switch (cmd) {
+-	case VCU_GCE_READ:
+-		if (!mtk_vcu_in_regs(vcu, addr))
+-			break;
+-		ret = cmdq_pkt_assign(pkt, CMDQ_THR_SPR_IDX0, CMDQ_ADDR_HIGH(addr));
+-		if (ret)
+-			return ret;
+-		return cmdq_pkt_read_s(pkt, CMDQ_THR_SPR_IDX0, CMDQ_ADDR_LOW(addr),
+-				       CMDQ_THR_SPR_IDX1);
+-	case VCU_GCE_WRITE:
+-		if (!mtk_vcu_in_regs(vcu, addr))
+-			break;
+-		ret = cmdq_pkt_assign(pkt, CMDQ_THR_SPR_IDX0, CMDQ_ADDR_HIGH(addr));
+-		if (ret)
+-			return ret;
+-		if (mask == GENMASK(31, 0))
+-			return cmdq_pkt_write_s_value(pkt, CMDQ_THR_SPR_IDX0,
+-						      CMDQ_ADDR_LOW(addr), data);
+-		return cmdq_pkt_write_s_mask_value(pkt, CMDQ_THR_SPR_IDX0,
+-						   CMDQ_ADDR_LOW(addr), data, mask);
+-	case VCU_GCE_POLL_REG:
+-		if (!mtk_vcu_in_regs(vcu, addr))
+-			break;
+-		return cmdq_pkt_poll_addr(pkt, addr, data, mask);
+-	case VCU_GCE_WAIT_EVENT:
+-		if (data >= VCU_GCE_EVENT_MAX || vcu->gce_event[data] < 0)
+-			break;
+-		return cmdq_pkt_wfe(pkt, vcu->gce_event[data], true);
+-	case VCU_GCE_MEM_MV:
+-		mutex_lock(&f->lock);
+-		ret = (mtk_vcu_in_regs(vcu, addr) || mtk_vcu_find_pa(f, addr, 4)) &&
+-		      mtk_vcu_find_pa(f, data, 4);
+-		mutex_unlock(&f->lock);
+-		if (!ret)
+-			break;
+-		return cmdq_pkt_mem_move(pkt, addr, data);
+-	default:
+-		break;
+-	}
+-	dev_info(vcu->dev, "rejected gce command %u addr %#llx data %#llx\n",
+-		 cmd, addr, data);
+-	return -EINVAL;
+-}
+-
+-static void mtk_vcu_gce_finish(struct work_struct *work)
++static int mtk_vcu_set_mmap_type(struct mtk_vcu_file *f, void __user *arg)
+ {
+-	struct mtk_vcu_gce_job *job = container_of(work, struct mtk_vcu_gce_job, work);
+-	struct mtk_vcu_chan *chan = job->chan;
+-
+-	if (job->sta)
+-		dev_err(chan->vcu->dev, "gce %d: error %d\n", chan->codec, job->sta);
+-	cmdq_pkt_destroy(chan->gce, &job->pkt);
+-	kfree(job);
+-
+-	mutex_lock(&chan->gce_lock);
+-	if (!--chan->gce_jobs && chan->unprepare)
+-		chan->unprepare(chan->hook_priv);
+-	mutex_unlock(&chan->gce_lock);
+-	wake_up_all(&chan->gce_wq);
+-}
+-
+-static void mtk_vcu_gce_done(struct mbox_client *cl, void *mssg)
+-{
+-	struct cmdq_cb_data *data = mssg;
+-	struct mtk_vcu_gce_job *job = container_of(data->pkt, struct mtk_vcu_gce_job, pkt);
+-	struct mtk_vcu_chan *chan = job->chan;
+-
+-	job->sta = data->sta;
+-	atomic_inc(&chan->gce_done);
+-	wake_up_all(&chan->gce_wq);
+-	queue_work(system_wq, &job->work);
+-}
+-
+-static int mtk_vcu_gce_flush(struct mtk_vcu_file *f, void __user *arg)
+-{
+-	struct mtk_vcu *vcu = f->vcu;
+-	struct vcu_gce_cmdq_obj obj;
+-	struct vcu_gce_cmds *cmds;
+-	struct mtk_vcu_gce_job *job;
+-	struct mtk_vcu_chan *chan;
+-	struct device *mbox_dev;
+-	u32 i;
+-	int ret;
++	struct vcu_map_obj obj;
+ 
+ 	if (copy_from_user(&obj, arg, sizeof(obj)))
+ 		return -EFAULT;
+-	chan = &vcu->chan[obj.codec_type ? MTK_VCU_VDEC : MTK_VCU_VENC];
+-	if (!chan->gce)
+-		return -ENODEV;
+-
+-	cmds = kvmalloc(sizeof(*cmds), GFP_KERNEL);
+-	if (!cmds)
+-		return -ENOMEM;
+-	if (copy_from_user(cmds, u64_to_user_ptr(obj.cmds_user_ptr), sizeof(*cmds))) {
+-		ret = -EFAULT;
+-		goto free_cmds;
+-	}
+-	if (cmds->cmd_cnt > VCU_GCE_CMD_MAX) {
+-		ret = -EINVAL;
+-		goto free_cmds;
+-	}
+-
+-	job = kzalloc(sizeof(*job), GFP_KERNEL);
+-	if (!job) {
+-		ret = -ENOMEM;
+-		goto free_cmds;
+-	}
+-	job->chan = chan;
+-	INIT_WORK(&job->work, mtk_vcu_gce_finish);
+-	/* At most 6 instructions a command, the event clears and the end. */
+-	ret = cmdq_pkt_create(chan->gce, &job->pkt,
+-			      (cmds->cmd_cnt * 6 + VCU_GCE_EVENT_MAX + 4) *
+-			      CMDQ_INST_SIZE);
+-	if (ret)
+-		goto free_job;
+-
+-	for (i = 0; i < VCU_GCE_EVENT_MAX && !ret; i++)
+-		if (vcu->gce_event[i] >= 0)
+-			ret = cmdq_pkt_clear_event(&job->pkt, vcu->gce_event[i]);
+-	for (i = 0; i < cmds->cmd_cnt && !ret; i++)
+-		ret = mtk_vcu_gce_cmd(f, &job->pkt, cmds->cmd[i], cmds->addr[i],
+-				      cmds->data[i], cmds->mask[i]);
+-	if (!ret)
+-		ret = cmdq_pkt_eoc(&job->pkt);
+-	if (!ret)
+-		ret = cmdq_pkt_jump_rel(&job->pkt, CMDQ_INST_SIZE, chan->gce_shift_pa);
+-	if (ret)
+-		goto destroy;
+-
+-	mutex_lock(&chan->gce_lock);
+-	if (!chan->gce_jobs++ && chan->prepare)
+-		chan->prepare(chan->hook_priv);
+-	mutex_unlock(&chan->gce_lock);
+-
+-	mbox_dev = chan->gce->chan->mbox->dev;
+-	dma_sync_single_for_device(mbox_dev, job->pkt.pa_base,
+-				   job->pkt.cmd_buf_size, DMA_TO_DEVICE);
+-	ret = mbox_send_message(chan->gce->chan, &job->pkt);
+-	if (ret < 0) {
+-		dev_err(vcu->dev, "gce %d: cannot send (%d)\n", chan->codec, ret);
+-		mutex_lock(&chan->gce_lock);
+-		if (!--chan->gce_jobs && chan->unprepare)
+-			chan->unprepare(chan->hook_priv);
+-		mutex_unlock(&chan->gce_lock);
+-		goto destroy;
+-	}
+-	mbox_client_txdone(chan->gce->chan, 0);
+-	kvfree(cmds);
+-	return 0;
+-
+-destroy:
+-	cmdq_pkt_destroy(chan->gce, &job->pkt);
+-free_job:
+-	kfree(job);
+-free_cmds:
+-	kvfree(cmds);
+-	return ret;
+-}
+-
+-static int mtk_vcu_gce_wait(struct mtk_vcu *vcu, void __user *arg)
+-{
+-	struct vcu_gce_obj obj;
+-	struct mtk_vcu_chan *chan;
+-	int ret;
+-
+-	if (copy_from_user(&obj, arg, sizeof(obj)))
+-		return -EFAULT;
+-	chan = &vcu->chan[obj.codec_type ? MTK_VCU_VDEC : MTK_VCU_VENC];
+-
+-	ret = wait_event_interruptible(chan->gce_wq,
+-				       atomic_add_unless(&chan->gce_done, -1, 0) ||
+-				       READ_ONCE(vcu->abort));
+-	if (ret)
+-		return ret;
++	WRITE_ONCE(f->map_buf, obj.map_buf == 1);
+ 	return 0;
+ }
+ 
+@@ -1136,7 +758,6 @@ static int mtk_vcu_open(struct inode *inode, struct file *file)
+ 	f->vcu = vcu;
+ 	mutex_init(&f->lock);
+ 	INIT_LIST_HEAD(&f->mva);
+-	INIT_LIST_HEAD(&f->pa);
+ 
+ 	/* One daemon (process) at a time. */
+ 	mutex_lock(&vcu->lock);
+@@ -1165,7 +786,6 @@ static int mtk_vcu_release(struct inode *inode, struct file *file)
+ {
+ 	struct mtk_vcu_file *f = file->private_data;
+ 	struct mtk_vcu *vcu = f->vcu;
+-	int i;
+ 
+ 	mutex_lock(&vcu->lock);
+ 	if (!--vcu->open_cnt) {
+@@ -1175,10 +795,6 @@ static int mtk_vcu_release(struct inode *inode, struct file *file)
+ 	}
+ 	mutex_unlock(&vcu->lock);
+ 
+-	/* The GCE may still read this file's pages. */
+-	for (i = 0; i < MTK_VCU_CODEC_MAX; i++)
+-		wait_event_timeout(vcu->chan[i].gce_wq, !READ_ONCE(vcu->chan[i].gce_jobs),
+-				   msecs_to_jiffies(1000));
+ 	mtk_vcu_free_all(f);
+ 	kfree(f);
+ 	return 0;
+@@ -1199,21 +815,14 @@ static long mtk_vcu_ioctl(struct file *file, unsigned int cmd, unsigned long arg
+ 		return mtk_vcu_get_object(vcu, uarg);
+ 	case VCU_GET_LOG_OBJECT:
+ 		return mtk_vcu_get_log(vcu, uarg);
+-	case VCU_GCE_SET_CMD_FLUSH:
+-		return mtk_vcu_gce_flush(f, uarg);
+-	case VCU_GCE_WAIT_CALLBACK:
+-		return mtk_vcu_gce_wait(vcu, uarg);
+-	case VCU_GET_BUFFER:
+-		return mtk_vcu_get_buffer(vcu, uarg);
++	case VCU_SET_MMAP_TYPE:
++		return mtk_vcu_set_mmap_type(f, uarg);
+ 	case VCU_CACHE_FLUSH_ALL:
++	case VCU_MVA_MAP_CACHE:
+ 		/* The buffers are coherent. */
+ 		return 0;
+ 	case VCU_MVA_ALLOCATION:
+ 	case VCU_MVA_FREE:
+-	case VCU_PA_ALLOCATION:
+-	case VCU_PA_FREE:
+-	case VCU_CACHE_FLUSH_BUFF:
+-	case VCU_CACHE_INVALIDATE_BUFF:
+ 		break;
+ 	default:
+ 		dev_dbg(vcu->dev, "unknown ioctl %#x\n", cmd);
+@@ -1222,24 +831,10 @@ static long mtk_vcu_ioctl(struct file *file, unsigned int cmd, unsigned long arg
+ 
+ 	if (copy_from_user(&mem, uarg, sizeof(mem)))
+ 		return -EFAULT;
+-	switch (cmd) {
+-	case VCU_MVA_ALLOCATION:
++	if (cmd == VCU_MVA_ALLOCATION)
+ 		ret = mtk_vcu_mva_alloc(f, &mem);
+-		break;
+-	case VCU_MVA_FREE:
++	else
+ 		ret = mtk_vcu_mva_free(f, &mem);
+-		break;
+-	case VCU_PA_ALLOCATION:
+-		ret = mtk_vcu_pa_alloc(f, &mem);
+-		break;
+-	case VCU_PA_FREE:
+-		ret = mtk_vcu_pa_free(f, &mem);
+-		break;
+-	default:
+-		/* The buffers are coherent. */
+-		ret = 0;
+-		break;
+-	}
+ 	if (ret)
+ 		return ret;
+ 	if (copy_to_user(uarg, &mem, sizeof(mem)))
+@@ -1252,52 +847,11 @@ static const struct file_operations mtk_vcu_fops = {
+ 	.open = mtk_vcu_open,
+ 	.release = mtk_vcu_release,
+ 	.unlocked_ioctl = mtk_vcu_ioctl,
+-	.compat_ioctl = compat_ptr_ioctl,
+ 	.mmap = mtk_vcu_mmap,
+ };
+ 
+ /* ---- Probe ---- */
+ 
+-static int mtk_vcu_init_gce(struct mtk_vcu *vcu)
+-{
+-	struct device *dev = vcu->dev;
+-	int i, n;
+-
+-	for (i = 0; i < VCU_GCE_EVENT_MAX; i++)
+-		vcu->gce_event[i] = -1;
+-	n = of_property_count_u32_elems(dev->of_node, "mediatek,gce-events");
+-	if (n > VCU_GCE_EVENT_MAX)
+-		return dev_err_probe(dev, -EINVAL, "too many mediatek,gce-events\n");
+-	for (i = 0; i < n; i++) {
+-		u32 ev;
+-
+-		of_property_read_u32_index(dev->of_node, "mediatek,gce-events", i, &ev);
+-		vcu->gce_event[i] = ev;
+-	}
+-
+-	for (i = 0; i < MTK_VCU_CODEC_MAX; i++) {
+-		struct mtk_vcu_chan *chan = &vcu->chan[i];
+-
+-		chan->gce = cmdq_mbox_create(dev, i);
+-		if (IS_ERR(chan->gce))
+-			return dev_err_probe(dev, PTR_ERR(chan->gce),
+-					     "no gce thread %d\n", i);
+-		chan->gce->client.rx_callback = mtk_vcu_gce_done;
+-		chan->gce_shift_pa = cmdq_get_shift_pa(chan->gce->chan);
+-	}
+-	vcu->gce_dev = vcu->chan[MTK_VCU_VDEC].gce->chan->mbox->dev;
+-	return 0;
+-}
+-
+-static void mtk_vcu_destroy_gce(struct mtk_vcu *vcu)
+-{
+-	int i;
+-
+-	for (i = 0; i < MTK_VCU_CODEC_MAX; i++)
+-		if (!IS_ERR_OR_NULL(vcu->chan[i].gce))
+-			cmdq_mbox_destroy(vcu->chan[i].gce);
+-}
+-
+ static int mtk_vcu_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1340,15 +894,8 @@ static int mtk_vcu_probe(struct platform_device *pdev)
+ 		spin_lock_init(&chan->msg_lock);
+ 		init_waitqueue_head(&chan->get_wq);
+ 		init_waitqueue_head(&chan->ack_wq);
+-		mutex_init(&chan->gce_lock);
+-		atomic_set(&chan->gce_done, 0);
+-		init_waitqueue_head(&chan->gce_wq);
+ 	}
+ 
+-	ret = mtk_vcu_init_gce(vcu);
+-	if (ret)
+-		goto err;
+-
+ 	platform_set_drvdata(pdev, vcu);
+ 
+ 	vcu->misc.minor = MISC_DYNAMIC_MINOR;
+@@ -1364,8 +911,6 @@ static int mtk_vcu_probe(struct platform_device *pdev)
+ 
+ err_drvdata:
+ 	platform_set_drvdata(pdev, NULL);
+-err:
+-	mtk_vcu_destroy_gce(vcu);
+ 	vfree(vcu->shmem);
+ 	return ret;
+ }
+@@ -1376,7 +921,6 @@ static void mtk_vcu_remove(struct platform_device *pdev)
+ 
+ 	misc_deregister(&vcu->misc);
+ 	platform_set_drvdata(pdev, NULL);
+-	mtk_vcu_destroy_gce(vcu);
+ 	vfree(vcu->shmem);
+ }
+ 
+@@ -1387,8 +931,7 @@ static int mtk_vcu_suspend(struct device *dev)
+ 
+ 	/* The daemon is frozen; it must not be in the middle of a frame. */
+ 	for (i = 0; i < MTK_VCU_CODEC_MAX; i++)
+-		if (READ_ONCE(vcu->chan[i].gce_jobs) ||
+-		    mutex_is_locked(&vcu->chan[i].send_lock))
++		if (mutex_is_locked(&vcu->chan[i].send_lock))
+ 			return -EBUSY;
+ 	return 0;
+ }
+diff --git a/drivers/media/platform/mediatek/vcu/mtk_vcu.h b/drivers/media/platform/mediatek/vcu/mtk_vcu.h
+index bd98449..eb19f77 100644
+--- a/drivers/media/platform/mediatek/vcu/mtk_vcu.h
++++ b/drivers/media/platform/mediatek/vcu/mtk_vcu.h
+@@ -1,9 +1,9 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ /*
+  * MediaTek Video Communication Unit (VCU): the in-kernel interface the video
+- * codec drivers use to talk to the codec "firmware", which on Android BSPs
+- * for MT8167/MT8168/MT8365-class SoCs is a userspace daemon (vpud) instead of
+- * a microcontroller. See mtk_vcu.c.
++ * codec drivers use to talk to the codec "firmware", which on
++ * MT8167/MT8168/MT8365-class SoCs is a userspace daemon (vpud) instead of a
++ * microcontroller. See mtk_vcu.c.
+  */
+ #ifndef MTK_VCU_H
+ #define MTK_VCU_H
+@@ -19,31 +19,16 @@ struct dma_buf;
+  */
+ enum mtk_vcu_ipi_id {
+ 	MTK_VCU_IPI_INIT = 0,
+-	MTK_VCU_IPI_VDEC_COMMON,
+-	MTK_VCU_IPI_VDEC_H264,
+-	MTK_VCU_IPI_VDEC_H265,
+-	MTK_VCU_IPI_VDEC_HEIF,
+-	MTK_VCU_IPI_VDEC_VP8,
+-	MTK_VCU_IPI_VDEC_VP9,
+-	MTK_VCU_IPI_VDEC_MPEG4,
+-	MTK_VCU_IPI_VDEC_H263,
+-	MTK_VCU_IPI_VDEC_S263,
+-	MTK_VCU_IPI_VDEC_XVID,
+-	MTK_VCU_IPI_VDEC_DIVX3,
+-	MTK_VCU_IPI_VDEC_DIVX4,
+-	MTK_VCU_IPI_VDEC_DIVX5,
+-	MTK_VCU_IPI_VDEC_MPEG12,
+-	MTK_VCU_IPI_VDEC_WMV,
+-	MTK_VCU_IPI_VDEC_RV30,
+-	MTK_VCU_IPI_VDEC_RV40,
+-	MTK_VCU_IPI_VENC_COMMON,
+-	MTK_VCU_IPI_VENC_H264,
+-	MTK_VCU_IPI_VENC_H265,
+-	MTK_VCU_IPI_VENC_VP8,
+-	MTK_VCU_IPI_VENC_MPEG4,
+-	MTK_VCU_IPI_VENC_HYBRID_H264,
+-	MTK_VCU_IPI_VENC_INHOUSE_H264,
+-	MTK_VCU_IPI_VENC_H263,
++	MTK_VCU_IPI_VDEC_H264 = 1,
++	MTK_VCU_IPI_VDEC_H265 = 2,
++	MTK_VCU_IPI_VDEC_VP8 = 3,
++	MTK_VCU_IPI_VDEC_VP9 = 4,
++	MTK_VCU_IPI_VDEC_MPEG4 = 5,
++	MTK_VCU_IPI_VDEC_MPEG12 = 7,
++	MTK_VCU_IPI_VENC_H264 = 11,
++	MTK_VCU_IPI_VENC_VP8 = 12,
++	MTK_VCU_IPI_VENC_H265 = 21,
++	MTK_VCU_IPI_VENC_HYBRID_H264 = 25,
+ 	MTK_VCU_IPI_MAX = 50,
+ };
+ 
+@@ -69,7 +54,7 @@ int mtk_vcu_ipi_register(struct platform_device *pdev, enum mtk_vcu_ipi_id id,
+ 			 void *priv);
+ int mtk_vcu_ipi_send(struct platform_device *pdev, enum mtk_vcu_ipi_id id,
+ 		     void *buf, unsigned int len, void *priv);
+-void *mtk_vcu_mapping_dm_addr(struct platform_device *pdev, u32 daemon_addr);
++void *mtk_vcu_mapping_dm_addr(struct platform_device *pdev, u64 daemon_addr);
+ bool mtk_vcu_running(struct platform_device *pdev);
+ unsigned int mtk_vcu_get_vdec_hw_capa(struct platform_device *pdev);
+ unsigned int mtk_vcu_get_venc_hw_capa(struct platform_device *pdev);
+@@ -83,28 +68,16 @@ void mtk_vcu_set_abort_handler(struct platform_device *pdev,
+ 			       enum mtk_vcu_codec codec,
+ 			       void (*abort)(void *priv), void *priv);
+ 
+-/*
+- * The daemon drives the codec registers through GCE command buffers. The
+- * codec driver powers the hardware for them: @prepare runs before the first
+- * of a burst of buffers, @unprepare after the last one has finished. Both may
+- * sleep.
+- */
+-void mtk_vcu_set_gce_hooks(struct platform_device *pdev,
+-			   enum mtk_vcu_codec codec,
+-			   void (*prepare)(void *priv),
+-			   void (*unprepare)(void *priv), void *priv);
+-
+ /*
+  * Lends a codec buffer (a bitstream or a frame) to the daemon for the
+- * message the codec driver sends next: the returned cookie goes where the
+- * daemon expects a buffer's file descriptor, and the daemon turns it into a
+- * dma-buf fd of its own (the VCU_GET_BUFFER ioctl, see mtk_vcu.c). @iova is
+- * the buffer's address on the codec's IOMMU. The VCU holds a reference to
+- * @dbuf until mtk_vcu_buf_return_all(), which the codec driver calls once
+- * the daemon has answered.
++ * message the codec driver sends next. The daemon gets the buffer's address
++ * on the codec's IOMMU, @iova, in the message and maps the buffer by it when
++ * it needs to read or write it itself. The VCU holds a reference to @dbuf
++ * until mtk_vcu_buf_return_all(), which the codec driver calls once the
++ * daemon has answered; the daemon's mappings hold their own.
+  */
+ int mtk_vcu_buf_lend(struct platform_device *pdev, enum mtk_vcu_codec codec,
+-		     struct dma_buf *dbuf, dma_addr_t iova, u32 *cookie);
++		     struct dma_buf *dbuf, dma_addr_t iova);
+ void mtk_vcu_buf_return_all(struct platform_device *pdev,
+ 			    enum mtk_vcu_codec codec);
+ 
+-- 
+2.56.1
+

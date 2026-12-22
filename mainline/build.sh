@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the pmOS kernel for onyx (2 GiB) from the android17-6.18 onyx tree.
+# Build the pmOS kernel for onyx (2 GiB) from a patched tree (see README.md).
 # Run inside <tree>/onyx/kernel-shell.nix.
 # Usage: mainline/build.sh <kernel tree> <output dir>
 set -euo pipefail

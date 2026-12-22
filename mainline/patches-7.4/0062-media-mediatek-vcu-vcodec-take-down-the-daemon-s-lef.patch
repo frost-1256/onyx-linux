@@ -1,0 +1,371 @@
+From 136f34982bb05a776f951f54fe4bf612ab2954fc Mon Sep 17 00:00:00 2001
+From: onyx <onyx@localhost>
+Date: Tue, 22 Dec 2026 18:03:49 +0900
+Subject: [PATCH 63/67] media: mediatek: vcu, vcodec: take down the daemon's
+ leftover mappings
+
+The daemon never unmaps the frames and bitstreams of a decoder, and of an
+encoder only the first frame: every session left up to 20 MB behind. Keep
+track of its mappings, and unmap those of an instance when it is gone.
+
+When the daemon stops, the frames it held stayed active in vb2: return
+them in stop_streaming.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../mediatek/vcodec/decoder/mtk_vcodec_dec.c  |  26 ++++
+ .../vcodec/decoder/vdec/vdec_vcu_if.c         |   4 +-
+ .../vcodec/encoder/venc/venc_vcu_if.c         |   3 +-
+ drivers/media/platform/mediatek/vcu/mtk_vcu.c | 139 +++++++++++++++++-
+ drivers/media/platform/mediatek/vcu/mtk_vcu.h |  12 +-
+ 5 files changed, 176 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/media/platform/mediatek/vcodec/decoder/mtk_vcodec_dec.c b/drivers/media/platform/mediatek/vcodec/decoder/mtk_vcodec_dec.c
+index d76e891..bf0b904 100644
+--- a/drivers/media/platform/mediatek/vcodec/decoder/mtk_vcodec_dec.c
++++ b/drivers/media/platform/mediatek/vcodec/decoder/mtk_vcodec_dec.c
+@@ -866,6 +866,30 @@ int vb2ops_vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	return 0;
+ }
+ 
++/*
++ * The frames a stateful decoder holds (for reference or display) come back
++ * with the flush, unless the firmware stopped: then they are still here.
++ */
++static void vdec_return_held_buffers(struct mtk_vcodec_dec_ctx *ctx,
++				     struct vb2_queue *q)
++{
++	struct mtk_video_dec_buf *buf;
++	struct vb2_buffer *vb;
++	unsigned int i;
++
++	mutex_lock(&ctx->lock);
++	for (i = 0; i < q->max_num_buffers; i++) {
++		vb = vb2_get_buffer(q, i);
++		if (!vb || vb->state != VB2_BUF_STATE_ACTIVE)
++			continue;
++		buf = container_of(to_vb2_v4l2_buffer(vb),
++				   struct mtk_video_dec_buf, m2m_buf.vb);
++		buf->used = false;
++		v4l2_m2m_buf_done(&buf->m2m_buf.vb, VB2_BUF_STATE_ERROR);
++	}
++	mutex_unlock(&ctx->lock);
++}
++
+ void vb2ops_vdec_stop_streaming(struct vb2_queue *q)
+ {
+ 	struct vb2_v4l2_buffer *src_buf = NULL, *dst_buf = NULL;
+@@ -922,6 +946,8 @@ void vb2ops_vdec_stop_streaming(struct vb2_queue *q)
+ 		v4l2_m2m_buf_done(dst_buf, VB2_BUF_STATE_ERROR);
+ 	}
+ 
++	if (!ctx->dev->vdec_pdata->uses_stateless_api)
++		vdec_return_held_buffers(ctx, q);
+ }
+ 
+ static void m2mops_vdec_device_run(void *priv)
+diff --git a/drivers/media/platform/mediatek/vcodec/decoder/vdec/vdec_vcu_if.c b/drivers/media/platform/mediatek/vcodec/decoder/vdec/vdec_vcu_if.c
+index 5ecba37..de1b252 100644
+--- a/drivers/media/platform/mediatek/vcodec/decoder/vdec/vdec_vcu_if.c
++++ b/drivers/media/platform/mediatek/vcodec/decoder/vdec/vdec_vcu_if.c
+@@ -457,6 +457,7 @@ static int vdec_vcu_init(struct mtk_vcodec_dec_ctx *ctx)
+ 	return 0;
+ 
+ err_deinit:
++	mtk_vcu_buf_forget(inst->vcu, inst);
+ 	vdec_vcu_send_cmd(inst, AP_IPIMSG_DEC_DEINIT);
+ err:
+ 	vdec_vcu_inst_del(inst);
+@@ -467,6 +468,7 @@ static void vdec_vcu_deinit(void *h_vdec)
+ {
+ 	struct vdec_vcu_inst *inst = h_vdec;
+ 
++	mtk_vcu_buf_forget(inst->vcu, inst);
+ 	vdec_vcu_send_cmd(inst, AP_IPIMSG_DEC_DEINIT);
+ 	vdec_vcu_inst_del(inst);
+ }
+@@ -500,7 +502,7 @@ static int vdec_vcu_lend(struct vdec_vcu_inst *inst, struct vb2_buffer *vb,
+ 	if (IS_ERR(dbuf))
+ 		return PTR_ERR(dbuf);
+ 	ret = mtk_vcu_buf_lend(inst->vcu, MTK_VCU_VDEC, dbuf,
+-			       vb2_dma_contig_plane_dma_addr(vb, plane));
++			       vb2_dma_contig_plane_dma_addr(vb, plane), inst);
+ 	dma_buf_put(dbuf);
+ 	return ret;
+ }
+diff --git a/drivers/media/platform/mediatek/vcodec/encoder/venc/venc_vcu_if.c b/drivers/media/platform/mediatek/vcodec/encoder/venc/venc_vcu_if.c
+index 65a7d22..41c7c5b 100644
+--- a/drivers/media/platform/mediatek/vcodec/encoder/venc/venc_vcu_if.c
++++ b/drivers/media/platform/mediatek/vcodec/encoder/venc/venc_vcu_if.c
+@@ -427,6 +427,7 @@ static int venc_vcu_deinit(void *handle)
+ 	};
+ 	int ret;
+ 
++	mtk_vcu_buf_forget(inst->vcu, inst);
+ 	ret = venc_vcu_send(inst, &msg, sizeof(msg));
+ 	while (inst->hw_users)
+ 		venc_vcu_hw_put(inst);
+@@ -583,7 +584,7 @@ static int venc_vcu_lend(struct venc_vcu_inst *inst, struct vb2_buffer *vb,
+ 		return -EINVAL;
+ 	}
+ 	ret = mtk_vcu_buf_lend(inst->vcu, MTK_VCU_VENC, dbuf,
+-			       vb2_dma_contig_plane_dma_addr(vb, plane));
++			       vb2_dma_contig_plane_dma_addr(vb, plane), inst);
+ 	dma_buf_put(dbuf);
+ 	return ret;
+ }
+diff --git a/drivers/media/platform/mediatek/vcu/mtk_vcu.c b/drivers/media/platform/mediatek/vcu/mtk_vcu.c
+index 864b7de..24d9e22 100644
+--- a/drivers/media/platform/mediatek/vcu/mtk_vcu.c
++++ b/drivers/media/platform/mediatek/vcu/mtk_vcu.c
+@@ -169,6 +169,8 @@ struct mtk_vcu {
+ 
+ 	struct mutex lent_lock;
+ 	struct list_head lent;		/* struct mtk_vcu_lent */
++	struct list_head maps;		/* struct mtk_vcu_map, in use */
++	struct list_head stale;		/* struct mtk_vcu_map, to unmap */
+ };
+ 
+ /* A codec buffer lent to the daemon (mtk_vcu_buf_lend()). */
+@@ -177,6 +179,22 @@ struct mtk_vcu_lent {
+ 	enum mtk_vcu_codec codec;
+ 	struct dma_buf *dbuf;
+ 	dma_addr_t iova;
++	void *owner;
++};
++
++/*
++ * The daemon's mapping of a lent buffer. Each codec instance of the daemon
++ * keeps a table of these; in the end a decoder leaves them all behind, and an
++ * encoder all but the first frame.
++ */
++struct mtk_vcu_map {
++	struct list_head list;
++	enum mtk_vcu_codec codec;
++	struct dma_buf *dbuf;
++	void *owner;
++	unsigned long uaddr;
++	unsigned long len;
++	u64 off;
+ };
+ 
+ struct mtk_vcu_buf {
+@@ -382,7 +400,7 @@ void mtk_vcu_set_abort_handler(struct platform_device *pdev,
+ EXPORT_SYMBOL_GPL(mtk_vcu_set_abort_handler);
+ 
+ int mtk_vcu_buf_lend(struct platform_device *pdev, enum mtk_vcu_codec codec,
+-		     struct dma_buf *dbuf, dma_addr_t iova)
++		     struct dma_buf *dbuf, dma_addr_t iova, void *owner)
+ {
+ 	struct mtk_vcu *vcu = platform_get_drvdata(pdev);
+ 	struct mtk_vcu_lent *lent;
+@@ -396,6 +414,7 @@ int mtk_vcu_buf_lend(struct platform_device *pdev, enum mtk_vcu_codec codec,
+ 	lent->dbuf = dbuf;
+ 	lent->iova = iova;
+ 	lent->codec = codec;
++	lent->owner = owner;
+ 
+ 	mutex_lock(&vcu->lent_lock);
+ 	list_add_tail(&lent->list, &vcu->lent);
+@@ -425,6 +444,73 @@ void mtk_vcu_buf_return_all(struct platform_device *pdev,
+ }
+ EXPORT_SYMBOL_GPL(mtk_vcu_buf_return_all);
+ 
++/*
++ * The next message ends the codec instance @owner in the daemon: when the
++ * daemon has handled that one, drop its mappings of the buffers lent for
++ * @owner.
++ */
++void mtk_vcu_buf_forget(struct platform_device *pdev, void *owner)
++{
++	struct mtk_vcu *vcu = platform_get_drvdata(pdev);
++	struct mtk_vcu_map *map, *tmp;
++
++	mutex_lock(&vcu->lent_lock);
++	list_for_each_entry_safe(map, tmp, &vcu->maps, list)
++		if (map->owner == owner)
++			list_move(&map->list, &vcu->stale);
++	mutex_unlock(&vcu->lent_lock);
++}
++EXPORT_SYMBOL_GPL(mtk_vcu_buf_forget);
++
++static void mtk_vcu_map_free(struct mtk_vcu_map *map)
++{
++	dma_buf_put(map->dbuf);
++	kfree(map);
++}
++
++/* In the daemon's thread for @codec, between two messages. */
++static void mtk_vcu_unmap_stale(struct mtk_vcu *vcu, enum mtk_vcu_codec codec)
++{
++	struct mm_struct *mm = current->mm;
++	struct mtk_vcu_map *map, *tmp;
++	struct vm_area_struct *vma;
++	LIST_HEAD(stale);
++	bool same;
++
++	mutex_lock(&vcu->lent_lock);
++	list_for_each_entry_safe(map, tmp, &vcu->stale, list)
++		if (map->codec == codec)
++			list_move(&map->list, &stale);
++	mutex_unlock(&vcu->lent_lock);
++
++	list_for_each_entry_safe(map, tmp, &stale, list) {
++		mmap_read_lock(mm);
++		vma = find_vma(mm, map->uaddr);
++		same = vma && vma->vm_start == map->uaddr &&
++		       vma->vm_end == map->uaddr + map->len &&
++		       vma->vm_file == map->dbuf->file;
++		mmap_read_unlock(mm);
++		if (same)
++			vm_munmap(map->uaddr, map->len);
++		mtk_vcu_map_free(map);
++	}
++}
++
++/* The daemon has gone, and its mappings with it. */
++static void mtk_vcu_drop_maps(struct mtk_vcu *vcu)
++{
++	struct mtk_vcu_map *map, *tmp;
++	LIST_HEAD(gone);
++
++	mutex_lock(&vcu->lent_lock);
++	list_splice_init(&vcu->maps, &gone);
++	list_splice_init(&vcu->stale, &gone);
++	mutex_unlock(&vcu->lent_lock);
++
++	list_for_each_entry_safe(map, tmp, &gone, list)
++		mtk_vcu_map_free(map);
++}
++
+ /* ---- IPI from the daemon ---- */
+ 
+ /* The daemon has gone (or said it is going): fail what waits for it. */
+@@ -530,6 +616,8 @@ static int mtk_vcu_get_object(struct mtk_vcu *vcu, void __user *arg)
+ 		return -EINVAL;
+ 	chan = &vcu->chan[mtk_vcu_ipi_codec(obj.id)];
+ 
++	mtk_vcu_unmap_stale(vcu, chan->codec);
++
+ 	WRITE_ONCE(chan->daemon_idle, true);
+ 	wake_up(&chan->ack_wq);
+ 
+@@ -673,11 +761,17 @@ static int mtk_vcu_mmap_mva(struct mtk_vcu_file *f, struct vm_area_struct *vma,
+ static int mtk_vcu_mmap_lent(struct mtk_vcu *vcu, struct vm_area_struct *vma,
+ 			     u64 iova, unsigned long len)
+ {
++	struct mtk_vcu_map *map, *old, *tmp;
+ 	struct mtk_vcu_lent *lent;
+ 	struct dma_buf *dbuf = NULL;
++	LIST_HEAD(gone);
+ 	u64 off;
+ 	int ret;
+ 
++	map = kzalloc(sizeof(*map), GFP_KERNEL);
++	if (!map)
++		return -ENOMEM;
++
+ 	mutex_lock(&vcu->lent_lock);
+ 	list_for_each_entry(lent, &vcu->lent, list) {
+ 		off = iova - lent->iova;
+@@ -685,15 +779,49 @@ static int mtk_vcu_mmap_lent(struct mtk_vcu *vcu, struct vm_area_struct *vma,
+ 		    len <= PAGE_ALIGN(lent->dbuf->size) - off) {
+ 			dbuf = lent->dbuf;
+ 			get_dma_buf(dbuf);
++			map->owner = lent->owner;
++			map->codec = lent->codec;
+ 			break;
+ 		}
+ 	}
+ 	mutex_unlock(&vcu->lent_lock);
+-	if (!dbuf)
++	if (!dbuf) {
++		kfree(map);
+ 		return -ENOENT;
++	}
++	map->dbuf = dbuf;
++	map->uaddr = vma->vm_start;
++	map->len = len;
++	map->off = off;
+ 	ret = dma_buf_mmap(dbuf, vma, off >> PAGE_SHIFT);
+-	dma_buf_put(dbuf);
+-	return ret;
++	if (ret) {
++		mtk_vcu_map_free(map);
++		return ret;
++	}
++
++	mutex_lock(&vcu->lent_lock);
++	list_for_each_entry_safe(old, tmp, &vcu->maps, list) {
++		if (old->uaddr < map->uaddr + len &&
++		    map->uaddr < old->uaddr + old->len) {
++			/* The daemon has unmapped this one itself. */
++			list_move(&old->list, &gone);
++		} else if (map->codec == MTK_VCU_VDEC &&
++			   old->owner == map->owner && old->dbuf == dbuf &&
++			   old->off == off) {
++			/*
++			 * A decoder only maps a buffer again when its table
++			 * (32 entries) had no room for the mapping before:
++			 * nothing uses that one any more.
++			 */
++			list_move(&old->list, &vcu->stale);
++		}
++	}
++	list_add_tail(&map->list, &vcu->maps);
++	mutex_unlock(&vcu->lent_lock);
++
++	list_for_each_entry_safe(old, tmp, &gone, list)
++		mtk_vcu_map_free(old);
++	return 0;
+ }
+ 
+ static int mtk_vcu_mmap(struct file *file, struct vm_area_struct *vma)
+@@ -790,6 +918,7 @@ static int mtk_vcu_release(struct inode *inode, struct file *file)
+ 	mutex_lock(&vcu->lock);
+ 	if (!--vcu->open_cnt) {
+ 		mtk_vcu_abort(vcu);
++		mtk_vcu_drop_maps(vcu);
+ 		put_pid(vcu->daemon);
+ 		vcu->daemon = NULL;
+ 	}
+@@ -867,6 +996,8 @@ static int mtk_vcu_probe(struct platform_device *pdev)
+ 	init_waitqueue_head(&vcu->log_wq);
+ 	mutex_init(&vcu->lent_lock);
+ 	INIT_LIST_HEAD(&vcu->lent);
++	INIT_LIST_HEAD(&vcu->maps);
++	INIT_LIST_HEAD(&vcu->stale);
+ 
+ 	for (i = 0; i < VCU_REG_NUM; i++) {
+ 		vcu->reg[i] = platform_get_resource(pdev, IORESOURCE_MEM, i);
+diff --git a/drivers/media/platform/mediatek/vcu/mtk_vcu.h b/drivers/media/platform/mediatek/vcu/mtk_vcu.h
+index eb19f77..9c1a514 100644
+--- a/drivers/media/platform/mediatek/vcu/mtk_vcu.h
++++ b/drivers/media/platform/mediatek/vcu/mtk_vcu.h
+@@ -72,13 +72,21 @@ void mtk_vcu_set_abort_handler(struct platform_device *pdev,
+  * Lends a codec buffer (a bitstream or a frame) to the daemon for the
+  * message the codec driver sends next. The daemon gets the buffer's address
+  * on the codec's IOMMU, @iova, in the message and maps the buffer by it when
+- * it needs to read or write it itself. The VCU holds a reference to @dbuf
++ * it needs to read or write it itself. @owner stands for the codec instance
++ * (see mtk_vcu_buf_forget()). The VCU holds a reference to @dbuf
+  * until mtk_vcu_buf_return_all(), which the codec driver calls once the
+  * daemon has answered; the daemon's mappings hold their own.
+  */
+ int mtk_vcu_buf_lend(struct platform_device *pdev, enum mtk_vcu_codec codec,
+-		     struct dma_buf *dbuf, dma_addr_t iova);
++		     struct dma_buf *dbuf, dma_addr_t iova, void *owner);
+ void mtk_vcu_buf_return_all(struct platform_device *pdev,
+ 			    enum mtk_vcu_codec codec);
+ 
++/*
++ * To be called right before the message that ends the codec instance @owner
++ * (as given to mtk_vcu_buf_lend()): the daemon leaves mappings of the
++ * instance's buffers behind, the VCU takes them down after that message.
++ */
++void mtk_vcu_buf_forget(struct platform_device *pdev, void *owner);
++
+ #endif /* MTK_VCU_H */
+-- 
+2.56.1
+

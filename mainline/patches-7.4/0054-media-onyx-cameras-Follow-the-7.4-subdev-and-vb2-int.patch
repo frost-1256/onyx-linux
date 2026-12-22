@@ -1,0 +1,89 @@
+From 64d587bef79ef7c0ec12e58ba9457e3e80081ca6 Mon Sep 17 00:00:00 2001
+From: onyx <onyx@localhost>
+Date: Tue, 22 Dec 2026 16:30:49 +0900
+Subject: [PATCH 55/67] media: onyx cameras: Follow the 7.4 subdev and vb2
+ interfaces
+
+---
+ drivers/media/i2c/gc02m1.c                            | 2 ++
+ drivers/media/i2c/gc2375h.c                           | 2 ++
+ drivers/media/platform/mediatek/isp/mtk_camsv_video.c | 3 +--
+ drivers/media/platform/mediatek/isp/mtk_seninf.c      | 1 +
+ 4 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/i2c/gc02m1.c b/drivers/media/i2c/gc02m1.c
+index 3746a93..d3dd4ec 100644
+--- a/drivers/media/i2c/gc02m1.c
++++ b/drivers/media/i2c/gc02m1.c
+@@ -575,6 +575,7 @@ static int gc02m1_enum_frame_size(struct v4l2_subdev *sd,
+ }
+ 
+ static int gc02m1_set_fmt(struct v4l2_subdev *sd,
++			  const struct v4l2_subdev_client_info *ci,
+ 			  struct v4l2_subdev_state *state,
+ 			  struct v4l2_subdev_format *fmt)
+ {
+@@ -586,6 +587,7 @@ static int gc02m1_set_fmt(struct v4l2_subdev *sd,
+ }
+ 
+ static int gc02m1_get_selection(struct v4l2_subdev *sd,
++				const struct v4l2_subdev_client_info *ci,
+ 				struct v4l2_subdev_state *state,
+ 				struct v4l2_subdev_selection *sel)
+ {
+diff --git a/drivers/media/i2c/gc2375h.c b/drivers/media/i2c/gc2375h.c
+index f32212c..a480dd9 100644
+--- a/drivers/media/i2c/gc2375h.c
++++ b/drivers/media/i2c/gc2375h.c
+@@ -499,6 +499,7 @@ static int gc2375h_enum_frame_size(struct v4l2_subdev *sd,
+ }
+ 
+ static int gc2375h_set_fmt(struct v4l2_subdev *sd,
++			   const struct v4l2_subdev_client_info *ci,
+ 			   struct v4l2_subdev_state *state,
+ 			   struct v4l2_subdev_format *fmt)
+ {
+@@ -510,6 +511,7 @@ static int gc2375h_set_fmt(struct v4l2_subdev *sd,
+ }
+ 
+ static int gc2375h_get_selection(struct v4l2_subdev *sd,
++				 const struct v4l2_subdev_client_info *ci,
+ 				 struct v4l2_subdev_state *state,
+ 				 struct v4l2_subdev_selection *sel)
+ {
+diff --git a/drivers/media/platform/mediatek/isp/mtk_camsv_video.c b/drivers/media/platform/mediatek/isp/mtk_camsv_video.c
+index 03ba19c..ab5eb99 100644
+--- a/drivers/media/platform/mediatek/isp/mtk_camsv_video.c
++++ b/drivers/media/platform/mediatek/isp/mtk_camsv_video.c
+@@ -476,8 +476,6 @@ static const struct vb2_ops mtk_cam_vb2_ops = {
+ 	.buf_queue = mtk_cam_vb2_buf_queue,
+ 	.start_streaming = mtk_cam_vb2_start_streaming,
+ 	.stop_streaming = mtk_cam_vb2_stop_streaming,
+-	.wait_prepare = vb2_ops_wait_prepare,
+-	.wait_finish = vb2_ops_wait_finish,
+ };
+ 
+ /* -----------------------------------------------------------------------------
+@@ -527,6 +525,7 @@ static int mtk_cam_enum_mbus_code(struct v4l2_subdev *sd,
+ }
+ 
+ static int mtk_cam_set_fmt(struct v4l2_subdev *sd,
++			   const struct v4l2_subdev_client_info *ci,
+ 			   struct v4l2_subdev_state *sd_state,
+ 			   struct v4l2_subdev_format *fmt)
+ {
+diff --git a/drivers/media/platform/mediatek/isp/mtk_seninf.c b/drivers/media/platform/mediatek/isp/mtk_seninf.c
+index 222b842..f5be0c1 100644
+--- a/drivers/media/platform/mediatek/isp/mtk_seninf.c
++++ b/drivers/media/platform/mediatek/isp/mtk_seninf.c
+@@ -945,6 +945,7 @@ static int seninf_enum_mbus_code(struct v4l2_subdev *sd,
+ }
+ 
+ static int seninf_set_fmt(struct v4l2_subdev *sd,
++			  const struct v4l2_subdev_client_info *ci,
+ 			  struct v4l2_subdev_state *state,
+ 			  struct v4l2_subdev_format *fmt)
+ {
+-- 
+2.56.1
+

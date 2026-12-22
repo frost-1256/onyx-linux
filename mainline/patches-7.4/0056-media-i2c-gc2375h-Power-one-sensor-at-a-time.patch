@@ -1,0 +1,79 @@
+From 6c64d083060035b2b3d264ad57e14c6a5df76bc0 Mon Sep 17 00:00:00 2001
+From: onyx <onyx@localhost>
+Date: Tue, 22 Dec 2026 17:17:58 +0900
+Subject: [PATCH 57/67] media: i2c: gc2375h: Power one sensor at a time
+
+Boards with this sensor on both sides have the two at the same address on
+one bus, told apart only by which one is held in reset. Take a semaphore
+while a sensor is powered, and power it down without a delay so that the
+other one can follow.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/media/i2c/gc2375h.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/i2c/gc2375h.c b/drivers/media/i2c/gc2375h.c
+index a480dd9..c83da73 100644
+--- a/drivers/media/i2c/gc2375h.c
++++ b/drivers/media/i2c/gc2375h.c
+@@ -20,6 +20,7 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/property.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/semaphore.h>
+ #include <linux/units.h>
+ 
+ #include <media/v4l2-cci.h>
+@@ -246,12 +247,23 @@ static inline struct gc2375h *to_gc2375h(struct v4l2_subdev *sd)
+ 	return container_of(sd, struct gc2375h, sd);
+ }
+ 
++/*
++ * The address is fixed. Boards with this sensor on both sides have the two on
++ * one bus and keep one in reset, so power a single sensor at a time. Taken and
++ * released from different contexts, hence not a mutex.
++ */
++static DEFINE_SEMAPHORE(gc2375h_powered, 1);
++
+ static int gc2375h_power_on(struct device *dev)
+ {
+ 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+ 	struct gc2375h *gc2375h = to_gc2375h(sd);
+ 	int ret;
+ 
++	/* Long enough for the other sensor's probe or power down */
++	if (down_timeout(&gc2375h_powered, msecs_to_jiffies(500)))
++		return -EBUSY;
++
+ 	/*
+ 	 * The stock power sequence: power down and reset asserted, DOVDD,
+ 	 * DVDD, AVDD, MCLK, then power down and reset released.
+@@ -293,6 +305,7 @@ static int gc2375h_power_on(struct device *dev)
+ err_dovdd:
+ 	regulator_disable(gc2375h->supplies[0].consumer);
+ err:
++	up(&gc2375h_powered);
+ 	dev_err(dev, "failed to power on: %d\n", ret);
+ 	return ret;
+ }
+@@ -308,6 +321,7 @@ static int gc2375h_power_off(struct device *dev)
+ 	regulator_disable(gc2375h->supplies[2].consumer);
+ 	regulator_disable(gc2375h->supplies[1].consumer);
+ 	regulator_disable(gc2375h->supplies[0].consumer);
++	up(&gc2375h_powered);
+ 
+ 	return 0;
+ }
+@@ -756,8 +770,6 @@ static int gc2375h_probe(struct i2c_client *client)
+ 
+ 	pm_runtime_set_active(dev);
+ 	pm_runtime_enable(dev);
+-	pm_runtime_set_autosuspend_delay(dev, 1000);
+-	pm_runtime_use_autosuspend(dev);
+ 	pm_runtime_idle(dev);
+ 
+ 	ret = v4l2_async_register_subdev_sensor(&gc2375h->sd);
+-- 
+2.56.1
+

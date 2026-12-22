@@ -1,0 +1,167 @@
+From c86e328c3451cad70886a7be42046d1b49f82d96 Mon Sep 17 00:00:00 2001
+From: hanaretamae <hanaretamae@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 14:13:00 +0900
+Subject: [PATCH 25/67] media: mediatek: isp: Restore CAMSV capture after
+ system sleep
+
+CAMSV device suspend testing passed, but actual deep sleep stopped
+both cameras after resume. Stop capture before
+gating clocks, then restore the format, frame buffer controller and
+queued DMA buffer on resume before restarting the source.
+
+Enable capture only when a queued buffer is available. If all buffers
+were held across suspend, the next QBUF supplies the DMA address and
+credit before re-enabling capture. Propagate source resume failures
+through the VB2 error path.
+
+onyx patch 0082-media-mediatek-isp-camsv-restore-capture-after-system-sleep.patch.
+---
+ .../platform/mediatek/isp/mtk_camsv_hw.c      | 60 +++++++++++--------
+ .../platform/mediatek/isp/mtk_camsv_video.c   | 12 ++--
+ 2 files changed, 43 insertions(+), 29 deletions(-)
+
+diff --git a/drivers/media/platform/mediatek/isp/mtk_camsv_hw.c b/drivers/media/platform/mediatek/isp/mtk_camsv_hw.c
+index 8e014d1..153abcb 100644
+--- a/drivers/media/platform/mediatek/isp/mtk_camsv_hw.c
++++ b/drivers/media/platform/mediatek/isp/mtk_camsv_hw.c
+@@ -87,6 +87,10 @@ void mtk_camsv_cmos_vf_hw_enable(struct mtk_cam_dev *cam_dev)
+ 	mtk_camsv_tg_write(cam_dev, CAMSV_TG_VF_CON,
+ 			     mtk_camsv_tg_read(cam_dev, CAMSV_TG_VF_CON) |
+ 			     CAMSV_TG_VF_CON_VFDATA_EN);
++
++	mtk_camsv_write(cam_dev, CAMSV_MODULE_EN,
++			  mtk_camsv_read(cam_dev, CAMSV_MODULE_EN) |
++			  CAMSV_MODULE_EN_IMGO_EN);
+ }
+ 
+ void mtk_camsv_cmos_vf_hw_disable(struct mtk_cam_dev *cam_dev)
+@@ -205,15 +209,6 @@ void mtk_camsv_setup(struct mtk_cam_dev *cam_dev, unsigned int count,
+ 		mtk_camsv_update_buffers_add(cam_dev, buf);
+ 	spin_unlock_irqrestore(&cam_dev->buf_list_lock, flags);
+ 
+-	/* CMOS_EN first */
+-	mtk_camsv_tg_write(cam_dev, CAMSV_TG_SEN_MODE,
+-			     mtk_camsv_tg_read(cam_dev, CAMSV_TG_SEN_MODE) |
+-			     CAMSV_TG_SEN_MODE_CMOS_EN);
+-
+-	/* finally, CAMSV_MODULE_EN : IMGO_EN */
+-	mtk_camsv_write(cam_dev, CAMSV_MODULE_EN,
+-			  mtk_camsv_read(cam_dev, CAMSV_MODULE_EN) |
+-			  CAMSV_MODULE_EN_IMGO_EN);
+ }
+ 
+ static irqreturn_t isp_irq_camsv(int irq, void *data)
+@@ -350,11 +345,18 @@ static void mtk_camsv_remove(struct platform_device *pdev)
+ static int mtk_camsv_runtime_suspend(struct device *dev)
+ {
+ 	struct mtk_cam_dev *cam_dev = dev_get_drvdata(dev);
++	int ret;
+ 
+ 	if (media_pad_pipeline(&cam_dev->vdev.vdev_pad) == &cam_dev->pipeline) {
+-		v4l2_subdev_disable_streams(&cam_dev->subdev,
+-					    cam_dev->subdev_pads[MTK_CAM_CIO_PAD_VIDEO].index,
+-					    BIT(0));
++		mtk_camsv_cmos_vf_hw_disable(cam_dev);
++		ret = v4l2_subdev_disable_streams(&cam_dev->subdev,
++					       cam_dev->subdev_pads[MTK_CAM_CIO_PAD_VIDEO].index,
++					       BIT(0));
++		if (ret) {
++			mtk_camsv_cmos_vf_hw_enable(cam_dev);
++			return ret;
++		}
++		synchronize_irq(cam_dev->irq);
+ 	}
+ 
+ 	clk_bulk_disable_unprepare(cam_dev->num_clks, cam_dev->clks);
+@@ -365,8 +367,11 @@ static int mtk_camsv_runtime_suspend(struct device *dev)
+ static int mtk_camsv_runtime_resume(struct device *dev)
+ {
+ 	struct mtk_cam_dev *cam_dev = dev_get_drvdata(dev);
++	struct mtk_cam_video_device *vdev = &cam_dev->vdev;
++	const struct v4l2_pix_format_mplane *fmt = &vdev->format;
+ 	struct mtk_cam_dev_buffer *buf;
+-	unsigned long flags = 0;
++	unsigned long flags;
++	unsigned int count = 0;
+ 	int ret;
+ 
+ 	ret = clk_bulk_prepare_enable(cam_dev->num_clks, cam_dev->clks);
+@@ -375,21 +380,22 @@ static int mtk_camsv_runtime_resume(struct device *dev)
+ 		return ret;
+ 	}
+ 
+-	if (media_pad_pipeline(&cam_dev->vdev.vdev_pad) == &cam_dev->pipeline) {
++	if (media_pad_pipeline(&vdev->vdev_pad) == &cam_dev->pipeline) {
+ 		spin_lock_irqsave(&cam_dev->buf_list_lock, flags);
+-		buf = list_first_entry_or_null(&cam_dev->buf_list,
+-					       struct mtk_cam_dev_buffer,
+-					       list);
+-		if (buf)
+-			mtk_camsv_update_buffers_add(cam_dev, buf);
+-
++		list_for_each_entry(buf, &cam_dev->buf_list, list)
++			count++;
+ 		spin_unlock_irqrestore(&cam_dev->buf_list_lock, flags);
+ 
+-		/* Stream on the sub-device */
+-		ret = v4l2_subdev_enable_streams(&cam_dev->subdev,
+-						 cam_dev->subdev_pads[MTK_CAM_CIO_PAD_VIDEO].index,
+-						 BIT(0));
++		/* The CAMSV register bank can lose its contents during system sleep. */
++		mtk_camsv_setup(cam_dev, count, vb2_get_num_buffers(&vdev->vbq),
++				fmt->width, fmt->height, fmt->plane_fmt[0].bytesperline,
++				vdev->fmtinfo->code);
++		if (count)
++			mtk_camsv_cmos_vf_hw_enable(cam_dev);
+ 
++		ret = v4l2_subdev_enable_streams(&cam_dev->subdev,
++					      cam_dev->subdev_pads[MTK_CAM_CIO_PAD_VIDEO].index,
++					      BIT(0));
+ 		if (ret)
+ 			goto fail_no_stream;
+ 	}
+@@ -397,7 +403,11 @@ static int mtk_camsv_runtime_resume(struct device *dev)
+ 	return 0;
+ 
+ fail_no_stream:
+-	mtk_cam_vb2_return_all_buffers(cam_dev, VB2_BUF_STATE_QUEUED);
++	mtk_camsv_cmos_vf_hw_disable(cam_dev);
++	synchronize_irq(cam_dev->irq);
++	mtk_cam_vb2_return_all_buffers(cam_dev, VB2_BUF_STATE_ERROR);
++	vb2_queue_error(&vdev->vbq);
++	clk_bulk_disable_unprepare(cam_dev->num_clks, cam_dev->clks);
+ 	return ret;
+ }
+ 
+diff --git a/drivers/media/platform/mediatek/isp/mtk_camsv_video.c b/drivers/media/platform/mediatek/isp/mtk_camsv_video.c
+index 6d57c7d..03ba19c 100644
+--- a/drivers/media/platform/mediatek/isp/mtk_camsv_video.c
++++ b/drivers/media/platform/mediatek/isp/mtk_camsv_video.c
+@@ -366,16 +366,20 @@ static void mtk_cam_vb2_buf_queue(struct vb2_buffer *vb)
+ 	struct mtk_cam_dev *cam = vb2_get_drv_priv(vb->vb2_queue);
+ 	struct mtk_cam_dev_buffer *buf = to_mtk_cam_dev_buffer(vb);
+ 	unsigned long flags;
++	bool start_capture;
+ 
+-	/* Add the buffer into the tracking list */
+ 	spin_lock_irqsave(&cam->buf_list_lock, flags);
+-	if (vb2_start_streaming_called(vb->vb2_queue) && list_empty(&cam->buf_list))
++	start_capture = vb2_start_streaming_called(vb->vb2_queue) &&
++			list_empty(&cam->buf_list);
++	if (start_capture)
+ 		mtk_camsv_update_buffers_add(cam, buf);
+-
+ 	list_add_tail(&buf->list, &cam->buf_list);
+-	spin_unlock_irqrestore(&cam->buf_list_lock, flags);
+ 	if (vb2_start_streaming_called(vb->vb2_queue))
+ 		mtk_camsv_fbc_inc(cam);
++	/* Also handles resume while all capture buffers were held. */
++	if (start_capture)
++		mtk_camsv_cmos_vf_hw_enable(cam);
++	spin_unlock_irqrestore(&cam->buf_list_lock, flags);
+ }
+ 
+ void mtk_cam_vb2_return_all_buffers(struct mtk_cam_dev *cam,
+-- 
+2.56.1
+

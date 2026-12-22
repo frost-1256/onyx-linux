@@ -1,4 +1,7 @@
-# Kernel patches
+# Kernel patches for 6.18
+
+For the branch `mainline-6.18`; the ones for 7.4 are in `../patches-7.4`, which
+has these too. Kept for the explanations.
 
 Changes to the android17-6.18 onyx tree (`hanaretamae/android_kernel_amazon_mt8168`,
 on top of 4e764795313e). Apply with `git apply` before `mainline/build.sh`.

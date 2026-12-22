@@ -1,0 +1,67 @@
+From 787e603094a0a51c94491250edad2d0990a2d5b4 Mon Sep 17 00:00:00 2001
+From: onyx <onyx@localhost>
+Date: Tue, 22 Dec 2026 16:18:24 +0900
+Subject: [PATCH 52/67] onyx: connectivity: no vendor pinctrl debug header
+
+---
+ arch/arm64/boot/dts/mediatek/Makefile                         | 1 +
+ .../common/connectivity_build_in_adapter.c                    | 4 ++--
+ .../onyx-connadp/common/connectivity_build_in_adapter.c       | 4 ++--
+ 3 files changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/Makefile b/arch/arm64/boot/dts/mediatek/Makefile
+index dfa6d5d..d248aab 100644
+--- a/arch/arm64/boot/dts/mediatek/Makefile
++++ b/arch/arm64/boot/dts/mediatek/Makefile
+@@ -189,3 +189,4 @@ DTC_FLAGS_mt7988a-bananapi-bpi-r4-pro-4e := -@
+ DTC_FLAGS_mt7988a-bananapi-bpi-r4-pro-8x := -@
+ DTC_FLAGS_mt8395-radxa-nio-12l := -@
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt8168-amazon-onyx.dtb
++dtb-$(CONFIG_ARCH_MEDIATEK) += mt8168-amazon-onyx-2g.dtb
+diff --git a/onyx/mtk_connectivity_module/common/connectivity_build_in_adapter.c b/onyx/mtk_connectivity_module/common/connectivity_build_in_adapter.c
+index 77a1061..8ce7e2e 100755
+--- a/onyx/mtk_connectivity_module/common/connectivity_build_in_adapter.c
++++ b/onyx/mtk_connectivity_module/common/connectivity_build_in_adapter.c
+@@ -32,7 +32,7 @@
+ #include <linux/of_reserved_mem.h>
+ 
+ #include <linux/interrupt.h>
+-#ifdef CONFIG_PINCTRL_MTK_PARIS
++#ifdef ONYX_VENDOR_PINCTRL_PARIS
+ #include <pinctrl-mtk-common-v2_debug.h>
+ #else
+ #include <linux/gpio.h>
+@@ -416,7 +416,7 @@ EXPORT_SYMBOL(connectivity_export_dump_thread_state);
+ 
+ int connectivity_export_gpio_get_tristate_input(unsigned int pin)
+ {
+-#ifdef CONFIG_PINCTRL_MTK_PARIS
++#ifdef ONYX_VENDOR_PINCTRL_PARIS
+ 	return gpio_get_tristate_input(pin);
+ #else
+ 	return gpio_get_value(pin);
+diff --git a/onyx/mtk_connectivity_module/onyx-connadp/common/connectivity_build_in_adapter.c b/onyx/mtk_connectivity_module/onyx-connadp/common/connectivity_build_in_adapter.c
+index 3393d22..448e3d1 100644
+--- a/onyx/mtk_connectivity_module/onyx-connadp/common/connectivity_build_in_adapter.c
++++ b/onyx/mtk_connectivity_module/onyx-connadp/common/connectivity_build_in_adapter.c
+@@ -34,7 +34,7 @@
+ 
+ #include <linux/interrupt.h>
+ 
+-#ifdef CONFIG_PINCTRL_MTK_PARIS
++#ifdef ONYX_VENDOR_PINCTRL_PARIS
+ #include <pinctrl-mtk-common-v2_debug.h>
+ #else
+ #include <linux/gpio.h>
+@@ -296,7 +296,7 @@ EXPORT_SYMBOL(connectivity_export_dump_thread_state);
+ 
+ int connectivity_export_gpio_get_tristate_input(unsigned int pin)
+ {
+-#ifdef CONFIG_PINCTRL_MTK_PARIS
++#ifdef ONYX_VENDOR_PINCTRL_PARIS
+ 	return gpio_get_tristate_input(pin);
+ #else
+ 	return gpio_get_value(pin);
+-- 
+2.56.1
+

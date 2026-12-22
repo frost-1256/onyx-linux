@@ -1,0 +1,147 @@
+From e45e5b0b55d2eadd994c190a44eeadaf81c3a448 Mon Sep 17 00:00:00 2001
+From: hanaretamae <hanaretamae@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 16:15:43 +0900
+Subject: [PATCH 36/67] rtc: mt6397: optionally mark "reboot bootloader" for
+ the MediaTek bootloader
+
+The MediaTek bootloaders read the reboot reason from the RTC spare
+register PDN1, which keeps its value over a reset: with bit 13 set, LK
+starts fastboot. The vendor kernels set it for "reboot bootloader"
+(mtk_rtc_common.c rtc_mark_fast). On onyx (MT8168, MT6357) the watchdog
+bit alone (0084) does not make LK stop in fastboot every time: Android
+init's fatal reboot "bootloader,bootstrap-apexd-failed" ended in a normal
+boot, again and again (G3 tests 438 and 439).
+
+With "mediatek,pdn1-reboot-reason" on the RTC node, set that bit for
+restart commands that start with "bootloader" (Android init adds
+",<reason>"), as 0084 does for the watchdog. The reboot-mode framework
+matches whole commands only.
+---
+ .../boot/dts/mediatek/mt8168-amazon-onyx.dts  | 10 +++--
+ drivers/rtc/rtc-mt6397.c                      | 39 +++++++++++++++++++
+ include/linux/mfd/mt6397/rtc.h                |  3 ++
+ 3 files changed, 49 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt8168-amazon-onyx.dts b/arch/arm64/boot/dts/mediatek/mt8168-amazon-onyx.dts
+index 6214d6c..3a83284 100644
+--- a/arch/arm64/boot/dts/mediatek/mt8168-amazon-onyx.dts
++++ b/arch/arm64/boot/dts/mediatek/mt8168-amazon-onyx.dts
+@@ -71,14 +71,16 @@ chosen {
+ 		 */
+ 		/*
+ 		 * androidboot.hardware and firmware_class.path as in the stock
+-		 * DTB; SELinux permissive while Android is brought up on 6.18
+-		 * (LineageOS 20 userdebug honours it). androidboot.onyx_gfx=mesa
++		 * DTB. SELinux is enforcing (no androidboot.selinux): the
++		 * bring-up's androidboot.selinux=permissive was left out of the
++		 * release (docs/adr/0010); a test image can append it to the boot
++		 * image cmdline. androidboot.onyx_gfx=mesa
+ 		 * selects the Mesa graphics stack in the shared vendor, which the
+ 		 * 4.14 kernel does not get (tools/make-onyx-618-vendor-files.py, removed; git 5168344).
+ 		 * Android passes androidboot.* in bootconfig on newer boot images;
+ 		 * the stock LK loads header v1 only, so they stay here.
+ 		 */
+-		bootargs = "console=tty0 androidboot.hardware=mt8168 androidboot.selinux=permissive firmware_class.path=/vendor/firmware androidboot.onyx_gfx=mesa";
++		bootargs = "console=tty0 androidboot.hardware=mt8168 firmware_class.path=/vendor/firmware androidboot.onyx_gfx=mesa";
+ 
+ 		/*
+ 		 * LK leaves the panel scanning out this buffer (/chosen
+@@ -624,6 +626,8 @@ mt6357_codec: audio-codec {
+ 	 */
+ 	rtc {
+ 		mediatek,year-base-1968;
++		/* LK starts fastboot after "reboot bootloader[,<reason>]" */
++		mediatek,pdn1-reboot-reason;
+ 	};
+ 
+ 	/*
+diff --git a/drivers/rtc/rtc-mt6397.c b/drivers/rtc/rtc-mt6397.c
+index 71c5a9f..d9a956d 100644
+--- a/drivers/rtc/rtc-mt6397.c
++++ b/drivers/rtc/rtc-mt6397.c
+@@ -14,8 +14,10 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/property.h>
++#include <linux/reboot.h>
+ #include <linux/regmap.h>
+ #include <linux/rtc.h>
++#include <linux/string.h>
+ #include <linux/mfd/mt6397/rtc.h>
+ 
+ static int mtk_rtc_write_trigger(struct mt6397_rtc *rtc)
+@@ -241,6 +243,36 @@ static int mtk_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
+ 	return ret;
+ }
+ 
++/*
++ * The MediaTek bootloaders read the reboot reason from the RTC spare
++ * register PDN1, which keeps its value over a reset: bit 13 makes LK start
++ * fastboot. The vendor kernels set it for "reboot bootloader"
++ * (mtk_rtc_common.c rtc_mark_fast). Android init asks for
++ * "bootloader,<reason>" after a fatal error in early boot, so every command
++ * that starts with "bootloader" sets it.
++ */
++#define RTC_PDN1		0x002c
++#define RTC_PDN1_FAST_BOOT	BIT(13)
++
++static int mtk_rtc_reboot_notify(struct notifier_block *nb, unsigned long action,
++				 void *data)
++{
++	struct mt6397_rtc *rtc = container_of(nb, struct mt6397_rtc, reboot_nb);
++	const char *cmd = data;
++
++	if (action != SYS_RESTART || !cmd || !str_has_prefix(cmd, "bootloader"))
++		return NOTIFY_DONE;
++
++	mutex_lock(&rtc->lock);
++	if (regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_PDN1,
++			       RTC_PDN1_FAST_BOOT, RTC_PDN1_FAST_BOOT) < 0 ||
++	    mtk_rtc_write_trigger(rtc) < 0)
++		dev_err(rtc->rtc_dev->dev.parent, "cannot mark the fastboot reboot\n");
++	mutex_unlock(&rtc->lock);
++
++	return NOTIFY_DONE;
++}
++
+ static const struct rtc_class_ops mtk_rtc_ops = {
+ 	.read_time  = mtk_rtc_read_time,
+ 	.set_time   = mtk_rtc_set_time,
+@@ -390,6 +422,13 @@ static int mtk_rtc_probe(struct platform_device *pdev)
+ 		rtc->rtc_dev->set_start_time = true;
+ 	}
+ 
++	if (device_property_read_bool(&pdev->dev, "mediatek,pdn1-reboot-reason")) {
++		rtc->reboot_nb.notifier_call = mtk_rtc_reboot_notify;
++		ret = devm_register_reboot_notifier(&pdev->dev, &rtc->reboot_nb);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = devm_rtc_register_device(rtc->rtc_dev);
+ 	if (ret)
+ 		return ret;
+diff --git a/include/linux/mfd/mt6397/rtc.h b/include/linux/mfd/mt6397/rtc.h
+index cf9067b..912e7b9 100644
+--- a/include/linux/mfd/mt6397/rtc.h
++++ b/include/linux/mfd/mt6397/rtc.h
+@@ -10,6 +10,7 @@
+ #define _LINUX_MFD_MT6397_RTC_H_
+ 
+ #include <linux/jiffies.h>
++#include <linux/notifier.h>
+ #include <linux/mutex.h>
+ #include <linux/regmap.h>
+ #include <linux/rtc.h>
+@@ -85,6 +86,8 @@ struct mt6397_rtc {
+ 	const struct mtk_rtc_data *data;
+ 	/* Added to the year register to give years since 1900 */
+ 	int                     year_offset;
++	/* Marks "reboot bootloader" for the MediaTek bootloader */
++	struct notifier_block   reboot_nb;
+ };
+ 
+ #endif /* _LINUX_MFD_MT6397_RTC_H_ */
+-- 
+2.56.1
+

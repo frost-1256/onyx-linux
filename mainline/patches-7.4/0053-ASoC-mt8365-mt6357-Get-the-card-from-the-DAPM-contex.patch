@@ -1,0 +1,35 @@
+From 35573a1e381abffb004afcdb8afa917abe19304e Mon Sep 17 00:00:00 2001
+From: onyx <onyx@localhost>
+Date: Tue, 22 Dec 2026 16:26:56 +0900
+Subject: [PATCH 54/67] ASoC: mt8365-mt6357: Get the card from the DAPM context
+ by its accessor
+
+---
+ sound/soc/mediatek/mt8365/mt8365-mt6357.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/sound/soc/mediatek/mt8365/mt8365-mt6357.c b/sound/soc/mediatek/mt8365/mt8365-mt6357.c
+index b1c22db..8921ee5 100644
+--- a/sound/soc/mediatek/mt8365/mt8365-mt6357.c
++++ b/sound/soc/mediatek/mt8365/mt8365-mt6357.c
+@@ -71,7 +71,7 @@ static struct mt8365_mt6357_priv *mt8365_mt6357_get_priv(struct snd_soc_card *ca
+ static int mt8365_mt6357_spk_event(struct snd_soc_dapm_widget *w,
+ 				   struct snd_kcontrol *kcontrol, int event)
+ {
+-	struct mt8365_mt6357_priv *priv = mt8365_mt6357_get_priv(w->dapm->card);
++	struct mt8365_mt6357_priv *priv = mt8365_mt6357_get_priv(snd_soc_dapm_to_card(w->dapm));
+ 
+ 	if (SND_SOC_DAPM_EVENT_ON(event)) {
+ 		gpiod_set_value_cansleep(priv->spk_pa_5v_en, 1);
+@@ -90,7 +90,7 @@ static int mt8365_mt6357_spk_event(struct snd_soc_dapm_widget *w,
+ static int mt8365_mt6357_hp_event(struct snd_soc_dapm_widget *w,
+ 				  struct snd_kcontrol *kcontrol, int event)
+ {
+-	struct mt8365_mt6357_priv *priv = mt8365_mt6357_get_priv(w->dapm->card);
++	struct mt8365_mt6357_priv *priv = mt8365_mt6357_get_priv(snd_soc_dapm_to_card(w->dapm));
+ 
+ 	gpiod_set_value_cansleep(priv->apa_sdn, SND_SOC_DAPM_EVENT_ON(event));
+ 	return 0;
+-- 
+2.56.1
+

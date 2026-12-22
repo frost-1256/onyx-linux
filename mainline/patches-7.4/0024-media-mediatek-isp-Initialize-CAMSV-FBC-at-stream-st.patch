@@ -1,0 +1,139 @@
+From fb9f6758b38e85884092e3b00bf855ef90c1c833 Mon Sep 17 00:00:00 2001
+From: hanaretamae <hanaretamae@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 14:12:59 +0900
+Subject: [PATCH 24/67] media: mediatek: isp: Initialize CAMSV FBC at stream
+ start
+
+Buffer allocation and stream start can be separated by autosuspend.
+Setting the frame buffer controller during allocation leaves its
+configuration dependent on whether the block was powered down or reset
+before capture started.
+
+Program the actual queue depth after the stream-start reset and before
+enabling capture. Replay the credits for buffers already queued there,
+while the device is held active by the start callback.
+
+onyx patch 0081-media-mediatek-isp-camsv-initialize-fbc-at-stream-start.patch.
+---
+ .../platform/mediatek/isp/mtk_camsv_hw.c      | 21 +++++++------------
+ .../platform/mediatek/isp/mtk_camsv_hw.h      |  4 ++--
+ .../platform/mediatek/isp/mtk_camsv_video.c   |  8 +++----
+ 3 files changed, 13 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/media/platform/mediatek/isp/mtk_camsv_hw.c b/drivers/media/platform/mediatek/isp/mtk_camsv_hw.c
+index 29692e2..8e014d1 100644
+--- a/drivers/media/platform/mediatek/isp/mtk_camsv_hw.c
++++ b/drivers/media/platform/mediatek/isp/mtk_camsv_hw.c
+@@ -118,24 +118,16 @@ void mtk_camsv_cmos_vf_hw_disable(struct mtk_cam_dev *cam_dev)
+  *     Drop condition: FBC_CNT == FBC_NUM
+  */
+ 
+-void mtk_camsv_fbc_init(struct mtk_cam_dev *cam_dev,
+-				 unsigned int num_buffers)
++static void mtk_camsv_fbc_init(struct mtk_cam_dev *cam_dev,
++			       unsigned int num_buffers)
+ {
+ 	unsigned int fbc_val;
+ 
+-	if (pm_runtime_resume_and_get(cam_dev->dev) < 0) {
+-		dev_err(cam_dev->dev, "failed to get pm_runtime\n");
+-		return;
+-	}
+-
+ 	fbc_val = mtk_camsv_read(cam_dev, CAMSV_IMGO_FBC);
+ 	fbc_val &= ~CAMSV_IMGO_FBC_FB_NUM;
+ 	fbc_val |= CAMSV_IMGO_FBC_EN;
+ 	fbc_val |= FIELD_PREP(CAMSV_IMGO_FBC_FB_NUM, num_buffers);
+ 	mtk_camsv_write(cam_dev, CAMSV_IMGO_FBC, fbc_val);
+-
+-	pm_runtime_mark_last_busy(cam_dev->dev);
+-	pm_runtime_put_autosuspend(cam_dev->dev);
+ }
+ 
+ void mtk_camsv_fbc_inc(struct mtk_cam_dev *cam_dev)
+@@ -150,6 +142,7 @@ void mtk_camsv_fbc_inc(struct mtk_cam_dev *cam_dev)
+ }
+ 
+ void mtk_camsv_setup(struct mtk_cam_dev *cam_dev, unsigned int count,
++		     unsigned int num_buffers,
+ 		     u32 w, u32 h, u32 bpl, u32 mbus_fmt)
+ {
+ 	const struct mtk_cam_conf *conf = cam_dev->conf;
+@@ -159,9 +152,6 @@ void mtk_camsv_setup(struct mtk_cam_dev *cam_dev, unsigned int count,
+ 	unsigned int i;
+ 	u32 tmp;
+ 
+-	for (i = 0; i < count; i++)
+-		mtk_camsv_fbc_inc(cam_dev);
+-
+ 	fmtinfo = mtk_cam_format_info_by_code(mbus_fmt);
+ 
+ 	mtk_camsv_tg_write(cam_dev, CAMSV_TG_SEN_MODE, conf->tg_sen_mode);
+@@ -185,6 +175,11 @@ void mtk_camsv_setup(struct mtk_cam_dev *cam_dev, unsigned int count,
+ 
+ 	mtk_camsv_write(cam_dev, CAMSV_SW_CTL, 0x0U);
+ 
++
++	mtk_camsv_fbc_init(cam_dev, num_buffers);
++	for (i = 0; i < count; i++)
++		mtk_camsv_fbc_inc(cam_dev);
++
+ 	mtk_camsv_write(cam_dev, CAMSV_INT_EN, INT_ST_MASK_CAMSV);
+ 
+ 	mtk_camsv_write(cam_dev, CAMSV_MODULE_EN,
+diff --git a/drivers/media/platform/mediatek/isp/mtk_camsv_hw.h b/drivers/media/platform/mediatek/isp/mtk_camsv_hw.h
+index 6b585a7..31b73ef 100644
+--- a/drivers/media/platform/mediatek/isp/mtk_camsv_hw.h
++++ b/drivers/media/platform/mediatek/isp/mtk_camsv_hw.h
+@@ -7,13 +7,13 @@
+ #ifndef __MTK_CAMSV_HW_H__
+ #define __MTK_CAMSV_HW_H__
+ 
+-void mtk_camsv_setup(struct mtk_cam_dev *cam_dev, unsigned int cont,
++void mtk_camsv_setup(struct mtk_cam_dev *cam_dev, unsigned int count,
++		     unsigned int num_buffers,
+ 		     u32 width, u32 height, u32 bpl, u32 mbus_fmt);
+ void mtk_camsv_update_buffers_add(struct mtk_cam_dev *cam_dev,
+ 				  struct mtk_cam_dev_buffer *buf);
+ void mtk_camsv_cmos_vf_hw_enable(struct mtk_cam_dev *cam_dev);
+ void mtk_camsv_cmos_vf_hw_disable(struct mtk_cam_dev *cam_dev);
+-void mtk_camsv_fbc_init(struct mtk_cam_dev *cam_dev, unsigned int num_buffers);
+ void mtk_camsv_fbc_inc(struct mtk_cam_dev *cam_dev);
+ 
+ #endif /* __MTK_CAMSV_HW_H__ */
+diff --git a/drivers/media/platform/mediatek/isp/mtk_camsv_video.c b/drivers/media/platform/mediatek/isp/mtk_camsv_video.c
+index 6fda69b..6d57c7d 100644
+--- a/drivers/media/platform/mediatek/isp/mtk_camsv_video.c
++++ b/drivers/media/platform/mediatek/isp/mtk_camsv_video.c
+@@ -314,7 +314,6 @@ static int mtk_cam_vb2_queue_setup(struct vb2_queue *vq,
+ {
+ 	struct mtk_cam_video_device *vdev =
+ 		vb2_queue_to_mtk_cam_video_device(vq);
+-	struct mtk_cam_dev *cam = vb2_get_drv_priv(vq);
+ 	const struct v4l2_pix_format_mplane *fmt = &vdev->format;
+ 	unsigned int size;
+ 
+@@ -327,8 +326,6 @@ static int mtk_cam_vb2_queue_setup(struct vb2_queue *vq,
+ 		return -EINVAL;
+ 	}
+ 
+-	mtk_camsv_fbc_init(cam, *num_buffers);
+-
+ 	return 0;
+ }
+ 
+@@ -413,8 +410,9 @@ static int mtk_cam_vb2_start_streaming(struct vb2_queue *vq,
+ 		goto fail_return_buffers;
+ 	}
+ 
+-	mtk_camsv_setup(cam, count, fmt->width, fmt->height,
+-			fmt->plane_fmt[0].bytesperline, vdev->fmtinfo->code);
++	mtk_camsv_setup(cam, count, vb2_get_num_buffers(vq),
++			fmt->width, fmt->height, fmt->plane_fmt[0].bytesperline,
++			vdev->fmtinfo->code);
+ 
+ 	/* Enable CMOS and VF */
+ 	mtk_camsv_cmos_vf_hw_enable(cam);
+-- 
+2.56.1
+

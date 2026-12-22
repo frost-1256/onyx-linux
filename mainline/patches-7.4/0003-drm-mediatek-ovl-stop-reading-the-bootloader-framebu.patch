@@ -1,0 +1,40 @@
+From 95fcebfc4b0673d96d79fb3aed8989c9ff21fb29 Mon Sep 17 00:00:00 2001
+From: hanaretamae <hanaretamae@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 14:12:35 +0900
+Subject: [PATCH 03/67] drm/mediatek: ovl: stop reading the bootloader
+ framebuffer at probe
+
+The onyx bootloader leaves OVL0 scanning out its framebuffer by physical
+address. Before probe, the driver core resumes the SMI larb (a runtime PM
+supplier), which turns translation on for the OVL0 port, and the reads
+fault (pa=0x0) until the CRTC is set up. Stop OVL0 in probe: EN takes
+effect at once, the layer enable only at the next frame. mtk_ovl_start()
+enables it again.
+
+onyx patch 0004-drm-mediatek-ovl-stop-reading-the-bootloader-framebuffer.patch.
+---
+ drivers/gpu/drm/mediatek/mtk_disp_ovl.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/gpu/drm/mediatek/mtk_disp_ovl.c b/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
+index c24c9d5..31f2fcb 100644
+--- a/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
++++ b/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
+@@ -647,6 +647,14 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, ret, "failed to enable ovl clk\n");
+ 	writel(0x0, priv->regs + DISP_REG_OVL_INTEN);
+ 	writel(0x0, priv->regs + DISP_REG_OVL_INTSTA);
++	/*
++	 * Nor read the framebuffer the bootloader left it scanning out by
++	 * physical address: translation is on for this port by now, and the
++	 * reads would fault until the CRTC is set up. EN takes effect at once,
++	 * the layer enable at the next frame; mtk_ovl_start() enables it again.
++	 */
++	writel(0x0, priv->regs + DISP_REG_OVL_EN);
++	writel(0x0, priv->regs + DISP_REG_OVL_SRC_CON);
+ 	clk_disable_unprepare(priv->clk);
+ 
+ 	ret = devm_request_irq(dev, irq, mtk_disp_ovl_irq_handler,
+-- 
+2.56.1
+

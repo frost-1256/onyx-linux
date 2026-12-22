@@ -1,0 +1,42 @@
+From 8b1b8027d723d3fc9bdf9aac93149bf07df5b6a5 Mon Sep 17 00:00:00 2001
+From: hanaretamae <hanaretamae@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 14:12:56 +0900
+Subject: [PATCH 12/67] onyx: media mediatek vcodec MT8365 encoder input plane
+ offsets
+
+onyx patch 0069-media-mediatek-vcodec-MT8365-encoder-input-plane-offsets.patch.
+---
+ .../mediatek/vcodec/encoder/venc/venc_vcu_if.c   | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/platform/mediatek/vcodec/encoder/venc/venc_vcu_if.c b/drivers/media/platform/mediatek/vcodec/encoder/venc/venc_vcu_if.c
+index 03b4aaa..8ee925a 100644
+--- a/drivers/media/platform/mediatek/vcodec/encoder/venc/venc_vcu_if.c
++++ b/drivers/media/platform/mediatek/vcodec/encoder/venc/venc_vcu_if.c
+@@ -606,9 +606,21 @@ static int venc_vcu_encode(void *handle, enum venc_start_opt opt,
+ 		}
+ 		msg.bs_mode = VCU_ENC_BS_MODE_FRAME;
+ 		msg.fb_num_planes = fb_vb->num_planes;
++		/*
++		 * A plane may start inside its dma-buf (data_offset), as when
++		 * both planes of NV12M share one buffer (Android's V4L2 Codec2
++		 * encoder): the daemon takes the plane's address and the offset.
++		 */
+ 		for (i = 0; i < fb_vb->num_planes && !ret; i++) {
+-			msg.input_addr[i] = frm_buf->fb_addr[i].dma_addr;
+-			msg.input_size[i] = frm_buf->fb_addr[i].size;
++			u32 offset = fb_vb->planes[i].data_offset;
++
++			if (offset >= frm_buf->fb_addr[i].size) {
++				ret = -EINVAL;
++				break;
++			}
++			msg.input_addr[i] = frm_buf->fb_addr[i].dma_addr + offset;
++			msg.input_size[i] = frm_buf->fb_addr[i].size - offset;
++			msg.data_offset[i] = offset;
+ 			ret = venc_vcu_lend(inst, fb_vb, i, &msg.input_fd[i]);
+ 		}
+ 		if (ret)
+-- 
+2.56.1
+

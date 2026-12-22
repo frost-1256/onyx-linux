@@ -1,0 +1,194 @@
+From aa68199a39784dd84916f31b2273d8a65ec76db6 Mon Sep 17 00:00:00 2001
+From: onyx <onyx@localhost>
+Date: Tue, 22 Dec 2026 16:14:30 +0900
+Subject: [PATCH 49/67] ASoC: mt8365-mt6357: Report the headphone jack
+
+---
+ drivers/input/misc/Kconfig                |  2 +-
+ drivers/input/misc/mt6357-accdet.c        | 45 ++++++++++++++++++++++-
+ sound/soc/mediatek/mt8365/mt8365-mt6357.c | 26 +++++++++++++
+ 3 files changed, 71 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
+index 63d8fc4..a364398 100644
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -1014,7 +1014,7 @@ config INPUT_RT5120_PWRKEY
+ 
+ config INPUT_MT6357_ACCDET
+ 	tristate "MediaTek MT6357 headset jack detection"
+-	depends on MFD_MT6397
++	depends on MFD_MT6397 && SND_SOC
+ 	help
+ 	  Reports plugging a headset into the jack of an MT6357 PMIC (its
+ 	  ACCDET block) as input switch events.
+diff --git a/drivers/input/misc/mt6357-accdet.c b/drivers/input/misc/mt6357-accdet.c
+index 14d716a..6ae9414 100644
+--- a/drivers/input/misc/mt6357-accdet.c
++++ b/drivers/input/misc/mt6357-accdet.c
+@@ -9,6 +9,10 @@
+  * triggered, and the driver flips the polarity after each event. Only plug
+  * in and out are reported (SW_HEADPHONE_INSERT, SW_JACK_PHYSICAL_INSERT);
+  * the ACCDET comparator (microphone, buttons) is left out.
++ *
++ * It is an ASoC component too, for the sound card's "mediatek,accdet": user
++ * space sound servers take the jack from the card's control, not from the
++ * input device.
+  */
+ #include <linux/bits.h>
+ #include <linux/delay.h>
+@@ -17,8 +21,11 @@
+ #include <linux/iopoll.h>
+ #include <linux/mfd/mt6397/core.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
++#include <sound/jack.h>
++#include <sound/soc.h>
+ 
+ /* The vendor kernel's reg_accdet.h */
+ #define AUD_TOP_CKPDN_CON0		0x208c
+@@ -52,6 +59,8 @@ struct mt6357_accdet {
+ 	struct device *dev;
+ 	struct regmap *regmap;
+ 	struct input_dev *input;
++	struct mutex lock;	/* plugged and jack */
++	struct snd_soc_jack *jack;
+ 	bool plugged;
+ };
+ 
+@@ -60,8 +69,37 @@ static void mt6357_accdet_report(struct mt6357_accdet *accdet)
+ 	input_report_switch(accdet->input, SW_HEADPHONE_INSERT, accdet->plugged);
+ 	input_report_switch(accdet->input, SW_JACK_PHYSICAL_INSERT, accdet->plugged);
+ 	input_sync(accdet->input);
++	if (accdet->jack)
++		snd_soc_jack_report(accdet->jack,
++				    accdet->plugged ? SND_JACK_HEADPHONE : 0,
++				    SND_JACK_HEADPHONE);
++}
++
++static int mt6357_accdet_set_jack(struct snd_soc_component *component,
++				  struct snd_soc_jack *jack, void *data)
++{
++	struct mt6357_accdet *accdet = snd_soc_component_get_drvdata(component);
++
++	guard(mutex)(&accdet->lock);
++	accdet->jack = jack;
++	mt6357_accdet_report(accdet);
++	return 0;
+ }
+ 
++static void mt6357_accdet_component_remove(struct snd_soc_component *component)
++{
++	struct mt6357_accdet *accdet = snd_soc_component_get_drvdata(component);
++
++	guard(mutex)(&accdet->lock);
++	accdet->jack = NULL;
++}
++
++static const struct snd_soc_component_driver mt6357_accdet_component = {
++	.name = "mt6357-accdet",
++	.set_jack = mt6357_accdet_set_jack,
++	.remove = mt6357_accdet_component_remove,
++};
++
+ static irqreturn_t mt6357_accdet_eint0(int irq, void *data)
+ {
+ 	struct mt6357_accdet *accdet = data;
+@@ -72,6 +110,7 @@ static irqreturn_t mt6357_accdet_eint0(int irq, void *data)
+ 	if (regmap_read(map, ACCDET_IRQ_STS, &sts) || !(sts & ACCDET_EINT0_IRQ))
+ 		return IRQ_NONE;
+ 
++	guard(mutex)(&accdet->lock);
+ 	accdet->plugged = !accdet->plugged;
+ 	/*
+ 	 * The EINT is active low (stock headset-eint-level-pol 8): wait for
+@@ -147,6 +186,8 @@ static int mt6357_accdet_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 	accdet->dev = &pdev->dev;
+ 	accdet->regmap = chip->regmap;
++	mutex_init(&accdet->lock);
++	platform_set_drvdata(pdev, accdet);
+ 
+ 	irq = platform_get_irq_byname(pdev, "eint0");
+ 	if (irq < 0)
+@@ -173,7 +214,9 @@ static int mt6357_accdet_probe(struct platform_device *pdev)
+ 					IRQF_ONESHOT, "mt6357-accdet", accdet);
+ 	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret, "cannot request EINT0\n");
+-	return 0;
++
++	return devm_snd_soc_register_component(&pdev->dev, &mt6357_accdet_component,
++					       NULL, 0);
+ }
+ 
+ static const struct of_device_id mt6357_accdet_of_match[] = {
+diff --git a/sound/soc/mediatek/mt8365/mt8365-mt6357.c b/sound/soc/mediatek/mt8365/mt8365-mt6357.c
+index 336ae07..b1c22db 100644
+--- a/sound/soc/mediatek/mt8365/mt8365-mt6357.c
++++ b/sound/soc/mediatek/mt8365/mt8365-mt6357.c
+@@ -18,6 +18,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/types.h>
+ 
++#include <sound/jack.h>
+ #include <sound/soc.h>
+ #include <sound/pcm_params.h>
+ 
+@@ -54,6 +55,7 @@ struct mt8365_mt6357_priv {
+ 	struct gpio_desc *spk_pa_5v_en;
+ 	struct gpio_desc *tab_spk_en;
+ 	struct gpio_desc *apa_sdn;
++	struct snd_soc_jack hp_jack;
+ 	u32 spk_vdd_on_us;
+ 	u32 spk_warmup_us;
+ };
+@@ -185,6 +187,24 @@ static void mt8365_mt6357_int_adda_shutdown(struct snd_pcm_substream *substream)
+ 	}
+ }
+ 
++/* The headphone jack, if the DT has its detection (mediatek,accdet) */
++static int mt8365_mt6357_int_adda_init(struct snd_soc_pcm_runtime *rtd)
++{
++	struct mtk_soc_card_data *soc_card_data = snd_soc_card_get_drvdata(rtd->card);
++	struct mt8365_mt6357_priv *priv = mt8365_mt6357_get_priv(rtd->card);
++	int ret;
++
++	if (!soc_card_data->accdet)
++		return 0;
++
++	ret = snd_soc_card_jack_new(rtd->card, "Headphone Jack",
++				    SND_JACK_HEADPHONE, &priv->hp_jack);
++	if (ret)
++		return ret;
++
++	return snd_soc_component_set_jack(soc_card_data->accdet, &priv->hp_jack, NULL);
++}
++
+ static const struct snd_soc_ops mt8365_mt6357_int_adda_ops = {
+ 	.startup = mt8365_mt6357_int_adda_startup,
+ 	.shutdown = mt8365_mt6357_int_adda_shutdown,
+@@ -296,6 +316,7 @@ static struct snd_soc_dai_link mt8365_mt6357_dais[] = {
+ 		.name = "MTK_Codec",
+ 		.no_pcm = 1,
+ 		.id = DAI_LINK_INT_ADDA,
++		.init = mt8365_mt6357_int_adda_init,
+ 		.ops = &mt8365_mt6357_int_adda_ops,
+ 		SND_SOC_DAILINK_REG(primary_codec),
+ 	},
+@@ -364,6 +385,11 @@ static int mt8365_mt6357_dev_probe(struct mtk_soc_card_data *soc_card_data, bool
+ 	struct mt8365_mt6357_priv *mach_priv;
+ 	int ret;
+ 
++	/* The common probe goes on without it: wait for the driver to load. */
++	if (!soc_card_data->accdet &&
++	    of_property_present(dev->of_node, "mediatek,accdet"))
++		return -EPROBE_DEFER;
++
+ 	ret = parse_dai_link_info(card);
+ 	if (ret)
+ 		goto err;
+-- 
+2.56.1
+

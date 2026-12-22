@@ -1,0 +1,112 @@
+From 34f487e4c99775c1d667594f047bdf74682b3884 Mon Sep 17 00:00:00 2001
+From: hanaretamae <hanaretamae@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 14:12:57 +0900
+Subject: [PATCH 15/67] onyx: phy media mediatek CSI0A 2D1C mode
+
+onyx patch 0072-phy-media-mediatek-CSI0A-2D1C-mode.patch.
+---
+ .../media/platform/mediatek/isp/mtk_seninf.c  | 12 +++++++-----
+ drivers/phy/mediatek/phy-mtk-mipi-csi-0-5.c   | 19 ++++++++++++++-----
+ 2 files changed, 21 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/media/platform/mediatek/isp/mtk_seninf.c b/drivers/media/platform/mediatek/isp/mtk_seninf.c
+index 7a93778..1375760 100644
+--- a/drivers/media/platform/mediatek/isp/mtk_seninf.c
++++ b/drivers/media/platform/mediatek/isp/mtk_seninf.c
+@@ -452,8 +452,8 @@ static void mtk_seninf_csi2_setup_phy(struct mtk_seninf *priv)
+ 	if (priv->inputs[CSI_PORT_0].phy) {
+ 		const struct mtk_seninf_input *input = &priv->inputs[CSI_PORT_0];
+ 
+-		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0,
+-				  DPHY_MODE, 0 /* 4D1C */);
++		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0, DPHY_MODE,
++				  input->phy_mode == SENINF_PHY_MODE_2D1C);
+ 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0,
+ 				  CK_SEL_1, input->bus.clock_lane);
+ 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0,
+@@ -466,8 +466,8 @@ static void mtk_seninf_csi2_setup_phy(struct mtk_seninf *priv)
+ 	if (priv->inputs[CSI_PORT_1].phy) {
+ 		const struct mtk_seninf_input *input = &priv->inputs[CSI_PORT_1];
+ 
+-		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI1,
+-				  DPHY_MODE, 0 /* 4D1C */);
++		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI1, DPHY_MODE,
++				  input->phy_mode == SENINF_PHY_MODE_2D1C);
+ 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI1,
+ 				  CK_SEL_1, input->bus.clock_lane);
+ 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI1,
+@@ -1142,7 +1142,9 @@ static int mtk_seninf_fwnode_parse(struct device *dev, unsigned int id)
+ 		ret = PTR_ERR(input->phy);
+ 		goto out;
+ 	}
+-	input->phy_mode = SENINF_PHY_MODE_4D1C;
++	/* The PHY reports a bus width of 2 lanes in 2D1C mode. */
++	input->phy_mode = phy_get_bus_width(input->phy) == 2 ?
++			  SENINF_PHY_MODE_2D1C : SENINF_PHY_MODE_4D1C;
+ 
+ 	asd->input = input;
+ 
+diff --git a/drivers/phy/mediatek/phy-mtk-mipi-csi-0-5.c b/drivers/phy/mediatek/phy-mtk-mipi-csi-0-5.c
+index 506cc7c..de52169 100644
+--- a/drivers/phy/mediatek/phy-mtk-mipi-csi-0-5.c
++++ b/drivers/phy/mediatek/phy-mtk-mipi-csi-0-5.c
+@@ -74,6 +74,7 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
+ {
+ 	struct mtk_mipi_cdphy_port *port = phy_get_drvdata(phy);
+ 	void __iomem *base = port->base;
++	bool two_d1c = port->num_lanes == 2;
+ 
+ 	/*
+ 	 * The driver currently supports DPHY and CD-PHY phys,
+@@ -89,19 +90,25 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
+ 	/*
+ 	 * Lane configuration:
+ 	 *
+-	 * Only 4 data + 1 clock is supported for now with the following mapping:
++	 * 4 data + 1 clock (4D1C) with the following mapping:
+ 	 *
+ 	 * CSIXA_LNR0 --> D2
+ 	 * CSIXA_LNR1 --> D0
+ 	 * CSIXA_LNR2 --> C
+ 	 * CSIXB_LNR0 --> D1
+ 	 * CSIXB_LNR1 --> D3
++	 *
++	 * or, with num-lanes = <2>, 2 data + 1 clock (2D1C) on the CSIXA half
++	 * with the clock on CSIXA_LNR1, as the Fire HD 8 Plus (2020) wires its
++	 * rear camera. CSIXB is left with no clock lane: putting CSIXB_LNR1 in
++	 * clock mode as well stops CSIXA from receiving anything. The CSIXB
++	 * half on its own (CSI0B) is not supported yet.
+ 	 */
+ 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L0_CKMODE_EN, 0);
+ 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L0_CKSEL, 1);
+-	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKMODE_EN, 0);
++	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKMODE_EN, two_d1c);
+ 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKSEL, 1);
+-	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKMODE_EN, 1);
++	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKMODE_EN, !two_d1c);
+ 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKSEL, 1);
+ 
+ 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA,
+@@ -181,8 +188,8 @@ static struct phy *mtk_mipi_cdphy_xlate(struct device *dev,
+ 		switch (args->args[0]) {
+ 		case PHY_TYPE_DPHY:
+ 			priv->mode = DPHY;
+-			if (priv->num_lanes != 4) {
+-				dev_err(dev, "Only 4D1C mode is supported for now!\n");
++			if (priv->num_lanes != 4 && priv->num_lanes != 2) {
++				dev_err(dev, "Only 4D1C and 2D1C modes are supported\n");
+ 				return ERR_PTR(-EINVAL);
+ 			}
+ 			break;
+@@ -263,6 +270,8 @@ static int mtk_mipi_cdphy_probe(struct platform_device *pdev)
+ 
+ 	port->phy = phy;
+ 	phy_set_drvdata(phy, port);
++	/* Tells the CSI receiver whether the port runs in 4D1C or 2D1C mode */
++	phy_set_bus_width(phy, port->num_lanes);
+ 
+ 	phy_provider = devm_of_phy_provider_register(dev, mtk_mipi_cdphy_xlate);
+ 	if (IS_ERR(phy_provider)) {
+-- 
+2.56.1
+

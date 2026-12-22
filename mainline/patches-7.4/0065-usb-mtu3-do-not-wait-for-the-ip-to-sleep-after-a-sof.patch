@@ -1,0 +1,98 @@
+From adb8455b1956996a19953ba40a64b92820bfa3e5 Mon Sep 17 00:00:00 2001
+From: onyx <onyx@localhost>
+Date: Tue, 22 Dec 2026 18:41:54 +0900
+Subject: [PATCH 66/67] usb: mtu3: do not wait for the ip to sleep after a soft
+ disconnect
+
+ssusb_gadget_suspend() pulls D+ down for system suspend, and without the
+pull-up the ip cannot sleep: with a cable to a host the suspend failed.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/usb/mtu3/mtu3_core.c | 9 ++++++---
+ drivers/usb/mtu3/mtu3_dr.h   | 4 ++--
+ drivers/usb/mtu3/mtu3_plat.c | 6 +++---
+ 3 files changed, 11 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/usb/mtu3/mtu3_core.c b/drivers/usb/mtu3/mtu3_core.c
+index fc27464..3a4b1ae 100644
+--- a/drivers/usb/mtu3/mtu3_core.c
++++ b/drivers/usb/mtu3/mtu3_core.c
+@@ -1011,7 +1011,7 @@ void ssusb_gadget_exit(struct ssusb_mtk *ssusb)
+ 	mtu3_hw_exit(mtu);
+ }
+ 
+-bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb)
++bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb, pm_message_t msg)
+ {
+ 	struct mtu3 *mtu = ssusb->u3d;
+ 
+@@ -1019,8 +1019,11 @@ bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb)
+ 	if (!mtu)
+ 		return true;
+ 
+-	/* device is started and pullup D+, ip can sleep */
+-	if (mtu->is_active && mtu->softconnect)
++	/*
++	 * device is started and pullup D+, ip can sleep;
++	 * ssusb_gadget_suspend() pulls D+ down for system suspend
++	 */
++	if (mtu->is_active && mtu->softconnect && PMSG_IS_AUTO(msg))
+ 		return true;
+ 
+ 	/* ip can't sleep if not pullup D+ when support device mode */
+diff --git a/drivers/usb/mtu3/mtu3_dr.h b/drivers/usb/mtu3/mtu3_dr.h
+index e325508..5161ba2 100644
+--- a/drivers/usb/mtu3/mtu3_dr.h
++++ b/drivers/usb/mtu3/mtu3_dr.h
+@@ -59,7 +59,7 @@ int ssusb_gadget_init(struct ssusb_mtk *ssusb);
+ void ssusb_gadget_exit(struct ssusb_mtk *ssusb);
+ int ssusb_gadget_suspend(struct ssusb_mtk *ssusb, pm_message_t msg);
+ int ssusb_gadget_resume(struct ssusb_mtk *ssusb, pm_message_t msg);
+-bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb);
++bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb, pm_message_t msg);
+ 
+ #else
+ static inline int ssusb_gadget_init(struct ssusb_mtk *ssusb)
+@@ -82,7 +82,7 @@ ssusb_gadget_resume(struct ssusb_mtk *ssusb, pm_message_t msg)
+ 	return 0;
+ }
+ 
+-static inline bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb)
++static inline bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb, pm_message_t msg)
+ {
+ 	return true;
+ }
+diff --git a/drivers/usb/mtu3/mtu3_plat.c b/drivers/usb/mtu3/mtu3_plat.c
+index e50e32c..0374621 100644
+--- a/drivers/usb/mtu3/mtu3_plat.c
++++ b/drivers/usb/mtu3/mtu3_plat.c
+@@ -46,14 +46,14 @@ int ssusb_check_clocks(struct ssusb_mtk *ssusb, u32 ex_clks)
+ 	return 0;
+ }
+ 
+-static int wait_for_ip_sleep(struct ssusb_mtk *ssusb)
++static int wait_for_ip_sleep(struct ssusb_mtk *ssusb, pm_message_t msg)
+ {
+ 	bool sleep_check = true;
+ 	u32 value;
+ 	int ret;
+ 
+ 	if (!ssusb->is_host)
+-		sleep_check = ssusb_gadget_ip_sleep_check(ssusb);
++		sleep_check = ssusb_gadget_ip_sleep_check(ssusb, msg);
+ 
+ 	if (!sleep_check)
+ 		return 0;
+@@ -538,7 +538,7 @@ static int mtu3_suspend_common(struct device *dev, pm_message_t msg)
+ 		return -EINVAL;
+ 	}
+ 
+-	ret = wait_for_ip_sleep(ssusb);
++	ret = wait_for_ip_sleep(ssusb, msg);
+ 	if (ret)
+ 		goto sleep_err;
+ 
+-- 
+2.56.1
+

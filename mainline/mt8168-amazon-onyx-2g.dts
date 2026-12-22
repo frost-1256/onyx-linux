@@ -58,6 +58,16 @@
 		kedump@54520000 {
 			reg = <0 0x54520000 0 0x10000>;
 		};
+
+		/*
+		 * LK's buffers, on the screen until mediatek-drm takes over:
+		 * mapped 1:1 for the OVL as soon as the M4U is switched on.
+		 */
+		framebuffer_2g_mem: framebuffer@b7850000 {
+			reg = <0 0xb7850000 0 0xbb8000>;
+			iommu-addresses = <&ovl0 0 0xb7850000 0 0xbb8000>;
+			no-map;
+		};
 	};
 };
 
@@ -96,6 +106,10 @@
 	};
 };
 
+&ovl0 {
+	memory-region = <&framebuffer_2g_mem>;
+};
+
 /*
  * The pull-up of the battery NTC. Nothing claims it, so it was switched off
  * 31 s after boot, and the battery then read -40 C.
@@ -113,6 +127,41 @@
 &mt6357_vcore_reg {
 	regulator-min-microvolt = <800000>;
 	regulator-max-microvolt = <800000>;
+};
+
+/*
+ * The sensors, for the IIO drivers instead of the vendor's. Both are on VIO28,
+ * which the stock kernel never switches off; unclaimed, it was switched off
+ * 31 s after boot, and the light sensor no longer answered.
+ */
+&i2c2 {
+	/delete-node/ gsensor@4c;
+	/delete-node/ alsps@23;
+
+	accelerometer@4c {
+		compatible = "mcube,mc3416";
+		reg = <0x4c>;
+		vdd-supply = <&mt6357_vio28_reg>;
+		/*
+		 * Stock: direction 5. x and y point the way of gravity, as
+		 * iio-sensor-proxy wants them (upright: y is negative).
+		 */
+		mount-matrix = "0", "-1", "0",
+			       "-1", "0", "0",
+			       "0", "0", "-1";
+	};
+
+	light-sensor@23 {
+		compatible = "liteon,ltr559";
+		reg = <0x23>;
+		interrupts-extended = <&pio 10 IRQ_TYPE_EDGE_FALLING>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&alsps_int_pins>;
+		vdd-supply = <&mt6357_vio28_reg>;
+		vddio-supply = <&mt6357_vio18_reg>;
+		/* Stock: near from 900, far below 600 */
+		proximity-near-level = <750>;
+	};
 };
 
 /* The card name, which selects the UCM profile (mainline/ucm2). */
@@ -159,6 +208,7 @@
 /* Mali-G52 r1 MC1, as the GPU reports; named first for programs that show it */
 &gpu {
 	compatible = "arm,mali-g52", "mediatek,mt8365-mali", "arm,mali-bifrost";
+	status = "okay";
 };
 
 /*
@@ -265,8 +315,22 @@
 	};
 };
 
+/*
+ * The stock three points (0.65, 0.70 and 0.80 V), all at the one voltage of
+ * vcore (see &mt6357_vcore_reg).
+ */
 &gpu_opp_table {
 	opp-450000000 {
+		opp-microvolt = <800000>;
+	};
+
+	opp-560000000 {
+		opp-hz = /bits/ 64 <560000000>;
+		opp-microvolt = <800000>;
+	};
+
+	opp-800000000 {
+		opp-hz = /bits/ 64 <800000000>;
 		opp-microvolt = <800000>;
 	};
 };
@@ -282,5 +346,94 @@
 	keys {
 		mediatek,long-press-mode = <1>;
 		power-off-time-sec = <2>;
+	};
+};
+
+/*
+ * Both cameras of this board are GC2375H (the 3 GiB boards have a GC02M1 at the
+ * back). They answer at the same address, and only the one out of reset does.
+ * The mux gives each its own bus so that both can be described; it has nothing
+ * to switch, so its states are the two master clock pins. The driver powers one
+ * sensor at a time. Rear: reset on GPIO 2 and power down on GPIO 3, the stock
+ * cam0 pins, tried out in all four combinations.
+ */
+/delete-node/ &rear_camera;
+/delete-node/ &front_camera;
+
+/ {
+	camera-i2c-mux {
+		compatible = "i2c-mux-pinctrl";
+		i2c-parent = <&i2c3>;
+		pinctrl-0 = <&rear_mclk_pins>;
+		pinctrl-1 = <&front_camera_pins>;
+		pinctrl-names = "rear", "front";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		i2c@0 {
+			reg = <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			camera@17 {
+				compatible = "galaxycore,gc2375h";
+				reg = <0x17>;
+				clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
+				assigned-clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
+				assigned-clock-parents = <&topckgen CLK_TOP_USB20_192M_D8>;
+				reset-gpios = <&pio 2 GPIO_ACTIVE_LOW>;
+				powerdown-gpios = <&pio 3 GPIO_ACTIVE_HIGH>;
+				dovdd-supply = <&mt6357_vcamio_reg>;
+				dvdd-supply = <&mt6357_vcamd_reg>;
+				avdd-supply = <&mt6357_vcama_reg>;
+				orientation = <1>;
+				rotation = <90>;
+
+				port {
+					rear_camera_out: endpoint {
+						remote-endpoint = <&seninf_csi0_in>;
+						data-lanes = <1>;
+						link-frequencies = /bits/ 64 <390000000>;
+					};
+				};
+			};
+		};
+
+		i2c@1 {
+			reg = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			camera@17 {
+				compatible = "galaxycore,gc2375h";
+				reg = <0x17>;
+				clocks = <&topckgen CLK_TOP_CAMTG1_SEL>;
+				assigned-clocks = <&topckgen CLK_TOP_CAMTG1_SEL>;
+				assigned-clock-parents = <&topckgen CLK_TOP_USB20_192M_D8>;
+				reset-gpios = <&pio 0 GPIO_ACTIVE_LOW>;
+				powerdown-gpios = <&pio 1 GPIO_ACTIVE_HIGH>;
+				dovdd-supply = <&mt6357_vcamio_reg>;
+				dvdd-supply = <&mt6357_vcamd_reg>;
+				avdd-supply = <&mt6357_vcama_reg>;
+				orientation = <0>;
+				rotation = <270>;
+
+				port {
+					front_camera_out: endpoint {
+						remote-endpoint = <&seninf_csi0b_in>;
+						data-lanes = <1>;
+						link-frequencies = /bits/ 64 <390000000>;
+					};
+				};
+			};
+		};
+	};
+};
+
+&pio {
+	rear_mclk_pins: rear-mclk-pins {
+		pins-mclk {
+			pinmux = <MT8365_PIN_65_CMMCLK0__FUNC_CMMCLK0>;
+		};
 	};
 };

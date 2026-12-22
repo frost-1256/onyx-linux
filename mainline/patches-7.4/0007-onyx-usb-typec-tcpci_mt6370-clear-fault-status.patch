@@ -1,0 +1,38 @@
+From d1fd25b93941a52efac1cf4e960e88e7a0433097 Mon Sep 17 00:00:00 2001
+From: hanaretamae <hanaretamae@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 14:12:54 +0900
+Subject: [PATCH 07/67] onyx: usb typec tcpci_mt6370 clear fault status
+
+onyx patch 0062-usb-typec-tcpci_mt6370-clear-fault-status.patch.
+---
+ drivers/usb/typec/tcpm/tcpci_mt6370.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/drivers/usb/typec/tcpm/tcpci_mt6370.c b/drivers/usb/typec/tcpm/tcpci_mt6370.c
+index fc8f1a0..7797514 100644
+--- a/drivers/usb/typec/tcpm/tcpci_mt6370.c
++++ b/drivers/usb/typec/tcpm/tcpci_mt6370.c
+@@ -97,6 +97,20 @@ static int mt6370_tcpc_set_vbus(struct tcpci *tcpci, struct tcpci_data *data,
+ static irqreturn_t mt6370_irq_handler(int irq, void *dev_id)
+ {
+ 	struct mt6370_priv *priv = dev_id;
++	struct regmap *regmap = priv->tcpci_data.regmap;
++	unsigned int fault;
++
++	/*
++	 * FAULT is unmasked in the TCPC's reset ALERT_MASK, and the alert
++	 * comes back until FAULT_STATUS is cleared, which tcpci_irq() does not
++	 * do: the alert line then stayed asserted and no later alert (CC
++	 * change) arrived. Seen on onyx when sourcing VBUS from a GPIO switch:
++	 * I2C interface error, then auto discharge failed on unplug.
++	 */
++	if (!regmap_read(regmap, TCPC_FAULT_STATUS, &fault) && fault) {
++		dev_dbg(priv->dev, "fault status %#x\n", fault);
++		regmap_write(regmap, TCPC_FAULT_STATUS, fault);
++	}
+ 
+ 	return tcpci_irq(priv->tcpci);
+ }
+-- 
+2.56.1
+

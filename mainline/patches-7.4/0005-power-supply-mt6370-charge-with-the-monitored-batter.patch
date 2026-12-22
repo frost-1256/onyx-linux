@@ -1,0 +1,88 @@
+From 85cc40f610f9a8049478fe9a9f2e7887686f3e9e Mon Sep 17 00:00:00 2001
+From: hanaretamae <hanaretamae@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 14:12:36 +0900
+Subject: [PATCH 05/67] power: supply: mt6370: charge with the monitored
+ battery limits
+
+The driver sets ICHG to 900 mA and leaves the charge voltage (VOREG),
+pre-charge and end-of-charge currents as it finds them, which on onyx is
+4.2 V instead of the 4.27 V that the vendor kernel programs. Take them
+from the battery the charger node refers to (monitored-battery), when one
+is described: constant-charge-voltage-max-microvolt,
+constant-charge-current-max-microamp, precharge-current-microamp and
+charge-term-current-microamp.
+
+onyx patch 0006-power-supply-mt6370-charge-with-the-monitored-battery-limits.patch.
+---
+ drivers/power/supply/mt6370-charger.c | 48 +++++++++++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+
+diff --git a/drivers/power/supply/mt6370-charger.c b/drivers/power/supply/mt6370-charger.c
+index ceb246b..730497d 100644
+--- a/drivers/power/supply/mt6370-charger.c
++++ b/drivers/power/supply/mt6370-charger.c
+@@ -727,6 +727,49 @@ static int mt6370_chg_init_setting(struct mt6370_priv *priv)
+ 	return 0;
+ }
+ 
++/*
++ * Charge with the limits of the battery the charger is connected to
++ * (monitored-battery), if one is described.
++ */
++static int mt6370_chg_init_battery(struct mt6370_priv *priv)
++{
++	struct power_supply_battery_info *info;
++	int ret;
++
++	if (power_supply_get_battery_info(priv->psy, &info))
++		return 0;
++
++	if (info->constant_charge_voltage_max_uv > 0) {
++		ret = mt6370_chg_field_set(priv, F_VOREG,
++					   info->constant_charge_voltage_max_uv);
++		if (ret)
++			return ret;
++	}
++
++	if (info->constant_charge_current_max_ua > 0) {
++		ret = mt6370_chg_field_set(priv, F_ICHG,
++					   info->constant_charge_current_max_ua);
++		if (ret)
++			return ret;
++	}
++
++	if (info->precharge_current_ua > 0) {
++		ret = mt6370_chg_field_set(priv, F_IPREC,
++					   info->precharge_current_ua);
++		if (ret)
++			return ret;
++	}
++
++	if (info->charge_term_current_ua > 0) {
++		ret = mt6370_chg_field_set(priv, F_IEOC,
++					   info->charge_term_current_ua);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
+ #define MT6370_CHG_DT_PROP_DECL(_name, _type, _field)	\
+ {							\
+ 	.name = "mediatek,chg-" #_name,			\
+@@ -901,6 +944,11 @@ static int mt6370_chg_probe(struct platform_device *pdev)
+ 		return dev_err_probe(dev, ret,
+ 				     "Failed to init mt6370 charger setting\n");
+ 
++	ret = mt6370_chg_init_battery(priv);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "Failed to apply the battery limits\n");
++
+ 	ret = mt6370_chg_init_irq(priv);
+ 	if (ret)
+ 		return ret;
+-- 
+2.56.1
+

@@ -1,0 +1,36 @@
+From 6008be39098576c9ab06b2bc516e979354978c0e Mon Sep 17 00:00:00 2001
+From: hanaretamae <hanaretamae@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 14:13:01 +0900
+Subject: [PATCH 27/67] media: mediatek: vcodec: accept portrait frames in the
+ encoder
+
+The encoder clamps the OUTPUT format to a landscape limit (1920x1088 on
+HD parts), so a portrait frame such as the 800x1280 panel of onyx is cut
+to 800x1088 and the Codec2 HAL refuses to encode it. The vendor 4.14
+driver swaps the limits for portrait frames ("width height swappable")
+and its media_codecs.xml declares can-swap-width-height. Do the same.
+---
+ .../platform/mediatek/vcodec/encoder/mtk_vcodec_enc.c      | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/media/platform/mediatek/vcodec/encoder/mtk_vcodec_enc.c b/drivers/media/platform/mediatek/vcodec/encoder/mtk_vcodec_enc.c
+index 95a0ee8..6ca3f14 100644
+--- a/drivers/media/platform/mediatek/vcodec/encoder/mtk_vcodec_enc.c
++++ b/drivers/media/platform/mediatek/vcodec/encoder/mtk_vcodec_enc.c
+@@ -309,6 +309,13 @@ static int vidioc_try_fmt_out(struct mtk_vcodec_enc_ctx *ctx, struct v4l2_format
+ 		max_height = MTK_VENC_HD_MAX_H;
+ 	}
+ 
++	/*
++	 * The limits are those of a landscape frame. The hardware also encodes
++	 * portrait frames of the same size, so apply them by orientation.
++	 */
++	if (pix_fmt_mp->height > pix_fmt_mp->width)
++		swap(max_width, max_height);
++
+ 	pix_fmt_mp->height = clamp(pix_fmt_mp->height, MTK_VENC_MIN_H, max_height);
+ 	pix_fmt_mp->width = clamp(pix_fmt_mp->width, MTK_VENC_MIN_W, max_width);
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,37 @@
+From 0a7ea86c08f93a0b3672caf97ae1ebf402e234f0 Mon Sep 17 00:00:00 2001
+From: hanaretamae <hanaretamae@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 20:16:37 +0900
+Subject: [PATCH 30/67] onyx: fix the I2C bus numbers and enable the
+ android_usb class
+
+The DT aliases give the I2C buses the numbers of the stock 4.14 kernel, so
+that sysfs paths keep their SELinux labels (test 480). The android_usb
+class lets Android's UsbService start the USB device side (test 460).
+---
+ arch/arm64/boot/dts/mediatek/mt8168-amazon-onyx.dts | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt8168-amazon-onyx.dts b/arch/arm64/boot/dts/mediatek/mt8168-amazon-onyx.dts
+index 699496e..6214d6c 100644
+--- a/arch/arm64/boot/dts/mediatek/mt8168-amazon-onyx.dts
++++ b/arch/arm64/boot/dts/mediatek/mt8168-amazon-onyx.dts
+@@ -43,6 +43,16 @@ / {
+ 	 * found no misc/system partition and did not hand over (test 199).
+ 	 */
+ 	aliases {
++		/*
++		 * Fixed I2C bus numbers, as on the stock 4.14 kernel: without
++		 * them the buses were numbered in probe order, which changed
++		 * between boots (the MT6370 on i2c-3 instead of i2c-0, test 480),
++		 * and sysfs paths that name a bus number lost their labels.
++		 */
++		i2c0 = &i2c0;
++		i2c1 = &i2c1;
++		i2c2 = &i2c2;
++		i2c3 = &i2c3;
+ 		mmc0 = &mmc0;
+ 		mmc1 = &mmc1;
+ 		serial0 = &uart0;
+-- 
+2.56.1
+

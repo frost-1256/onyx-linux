@@ -1,0 +1,129 @@
+From ba53b4fe0b7b644cf99dd88e4a17a570a5fbee13 Mon Sep 17 00:00:00 2001
+From: onyx <onyx@localhost>
+Date: Tue, 22 Dec 2026 18:03:50 +0900
+Subject: [PATCH 64/67] onyx: wlan: set the MAC address with eth_hw_addr_set()
+
+The networking core warns about direct writes to dev_addr.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../wlan/core/gen4m/os/linux/gl_bow.c                    | 2 +-
+ .../wlan/core/gen4m/os/linux/gl_init.c                   | 9 +++------
+ .../wlan/core/gen4m/os/linux/gl_kal.c                    | 3 +--
+ .../wlan/core/gen4m/os/linux/gl_nan.c                    | 2 +-
+ .../wlan/core/gen4m/os/linux/gl_p2p.c                    | 4 ++--
+ .../wlan/core/gen4m/os/linux/gl_p2p_cfg80211.c           | 2 +-
+ 6 files changed, 9 insertions(+), 13 deletions(-)
+
+diff --git a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_bow.c b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_bow.c
+index 2ad1673..88dc897 100644
+--- a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_bow.c
++++ b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_bow.c
+@@ -1093,7 +1093,7 @@ u_int8_t kalInitBowDevice(IN struct GLUE_INFO *prGlueInfo, IN const char *prDevN
+ 		/* 1.2 fill hardware address */
+ 		COPY_MAC_ADDR(rMacAddr, prAdapter->rMyMacAddr);
+ 		rMacAddr[0] |= 0x2;	/* change to local administrated address */
+-		kalMemCopy(prGlueInfo->rBowInfo.prDevHandler->dev_addr, rMacAddr, ETH_ALEN);
++		eth_hw_addr_set(prGlueInfo->rBowInfo.prDevHandler, (const u8 *)rMacAddr);
+ 		kalMemCopy(prGlueInfo->rBowInfo.prDevHandler->perm_addr,
+ 			   prGlueInfo->rBowInfo.prDevHandler->dev_addr, ETH_ALEN);
+ 
+diff --git a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_init.c b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_init.c
+index bf4e279..4c7d266 100644
+--- a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_init.c
++++ b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_init.c
+@@ -2349,7 +2349,7 @@ static int wlanSetMacAddress(struct net_device *ndev, void *addr)
+ 		wlanGetBssIdx(ndev));
+ 
+ 	COPY_MAC_ADDR(prAisBssInfo->aucOwnMacAddr, sa->sa_data);
+-	COPY_MAC_ADDR(ndev->dev_addr, sa->sa_data);
++	eth_hw_addr_set(ndev, (const u8 *)sa->sa_data);
+ 	DBGLOG(INIT, INFO,
+ 		"[wlan%d] Set connect random macaddr to " MACSTR ".\n",
+ 		prAisBssInfo->ucBssIndex,
+@@ -5021,8 +5021,7 @@ static int32_t wlanOnPreNetRegister(struct GLUE_INFO *prGlueInfo,
+ 			DBGLOG(INIT, WARN, "set MAC addr fail 0x%x\n",
+ 							rStatus);
+ 		} else {
+-			kalMemCopy(prGlueInfo->prDevHandler->dev_addr,
+-					&MacAddr.sa_data, ETH_ALEN);
++			eth_hw_addr_set(prGlueInfo->prDevHandler, (const u8 *)&MacAddr.sa_data);
+ 			kalMemCopy(prGlueInfo->prDevHandler->perm_addr,
+ 					prGlueInfo->prDevHandler->dev_addr,
+ 					ETH_ALEN);
+@@ -5037,9 +5036,7 @@ static int32_t wlanOnPreNetRegister(struct GLUE_INFO *prGlueInfo,
+ 		if (KAL_AIS_NUM > 1) {
+ 			prDevHandler = wlanGetNetDev(prGlueInfo, 1);
+ 			if (prDevHandler) {
+-				kalMemCopy(prDevHandler->dev_addr,
+-					&prAdapter->rWifiVar.aucMacAddress1,
+-					ETH_ALEN);
++				eth_hw_addr_set(prDevHandler, (const u8 *)&prAdapter->rWifiVar.aucMacAddress1);
+ 				kalMemCopy(prDevHandler->perm_addr,
+ 					prDevHandler->dev_addr,
+ 					ETH_ALEN);
+diff --git a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_kal.c b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_kal.c
+index df64d61..640e5ac 100644
+--- a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_kal.c
++++ b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_kal.c
+@@ -825,8 +825,7 @@ void kalUpdateMACAddress(IN struct GLUE_INFO *prGlueInfo,
+ 
+ 	if (UNEQUAL_MAC_ADDR(prGlueInfo->prDevHandler->dev_addr,
+ 			     pucMacAddr))
+-		memcpy(prGlueInfo->prDevHandler->dev_addr, pucMacAddr,
+-		       PARAM_MAC_ADDR_LEN);
++		eth_hw_addr_set(prGlueInfo->prDevHandler, (const u8 *)pucMacAddr);
+ }
+ 
+ #if CFG_TCP_IP_CHKSUM_OFFLOAD
+diff --git a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_nan.c b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_nan.c
+index 92ec3ea..6a32af4 100644
+--- a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_nan.c
++++ b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_nan.c
+@@ -732,7 +732,7 @@ glRegisterNAN(struct GLUE_INFO *prGlueInfo, const char *prDevName)
+ 
+ 	/* change to local administrated address */
+ 	rMacAddr[0] ^= (eRole + 1) << 3;
+-	kalMemCopy(prNanDev->dev_addr, rMacAddr, ETH_ALEN);
++	eth_hw_addr_set(prNanDev, (const u8 *)rMacAddr);
+ 	kalMemCopy(prNanDev->perm_addr, prNanDev->dev_addr, ETH_ALEN);
+ 
+ 	if (glSetupNAN(prGlueInfo, prNanWdev, prNanDev, eRole) != 0) {
+diff --git a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_p2p.c b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_p2p.c
+index a59d3d8..00cdaf2 100644
+--- a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_p2p.c
++++ b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_p2p.c
+@@ -1373,7 +1373,7 @@ u_int8_t glRegisterP2P(struct GLUE_INFO *prGlueInfo, const char *prDevName,
+ 
+ 		DBGLOG(INIT, INFO, "Set p2p role[%d] mac to " MACSTR "\n",
+ 				i, MAC2STR(rMacAddr));
+-		kalMemCopy(prP2pDev->dev_addr, rMacAddr, ETH_ALEN);
++		eth_hw_addr_set(prP2pDev, (const u8 *)rMacAddr);
+ 		kalMemCopy(prP2pDev->perm_addr, prP2pDev->dev_addr, ETH_ALEN);
+ 
+ 		if (glSetupP2P(prGlueInfo, prP2pWdev, prP2pDev, i, fgIsApMode)
+@@ -2278,7 +2278,7 @@ int p2pSetMACAddress(IN struct net_device *prDev, void *addr)
+ 		return -EINVAL;
+ 	}
+ 
+-	COPY_MAC_ADDR(prDev->dev_addr, sa->sa_data);
++	eth_hw_addr_set(prDev, (const u8 *)sa->sa_data);
+ 
+ 	if ((prP2pInfo->prDevHandler == prDev)
+ 		&& mtk_IsP2PNetDevice(prGlueInfo, prDev)) {
+diff --git a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_p2p_cfg80211.c b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_p2p_cfg80211.c
+index d9c18ed..d8f6e26 100644
+--- a/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_p2p_cfg80211.c
++++ b/onyx/mtk_connectivity_module/wlan/core/gen4m/os/linux/gl_p2p_cfg80211.c
+@@ -411,7 +411,7 @@ struct wireless_dev *mtk_p2p_cfg80211_add_iface(struct wiphy *wiphy,
+ 					prGlueInfo->prAdapter
+ 						->prP2pInfo->u4DeviceNum << 2;
+ 		}
+-		kalMemCopy(prNewNetDevice->dev_addr, rMacAddr, ETH_ALEN);
++		eth_hw_addr_set(prNewNetDevice, (const u8 *)rMacAddr);
+ 		kalMemCopy(prNewNetDevice->perm_addr, rMacAddr, ETH_ALEN);
+ 
+ 		DBGLOG(P2P, INFO,
+-- 
+2.56.1
+

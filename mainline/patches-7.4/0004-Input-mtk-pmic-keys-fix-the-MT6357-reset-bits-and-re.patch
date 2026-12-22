@@ -1,0 +1,46 @@
+From aeed797cf7d825e7936b506d395a5b98ec958dd2 Mon Sep 17 00:00:00 2001
+From: hanaretamae <hanaretamae@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 14:12:35 +0900
+Subject: [PATCH 04/67] Input: mtk-pmic-keys: fix the MT6357 reset bits and
+ release irqs
+
+MT6357 TOP_RST_MISC has the layout of MT6331: HOMEKEY_RST_EN is bit 8,
+PWRKEY_RST_EN bit 9 and PWRKEY_RST_TD bits 12-13 (vendor 4.14 upmu_hw.h
+for MT6357). The MT6357 entry used the MT6358 bits, where bit 5 of the
+MT6357 register is WDTRSTB_DEB and bits 8-9 are the key reset enables,
+and gave the home key MTK_PMIC_HOMEKEY_INDEX (1) as its reset mask.
+
+MT6357 also raises separate release interrupts (powerkey_r, homekey_r,
+which mt6397-core already provides), so without key_release_irq the
+keys never report a release.
+
+onyx patch 0005-Input-mtk-pmic-keys-fix-the-MT6357-reset-bits-and-release-irqs.patch.
+---
+ drivers/input/keyboard/mtk-pmic-keys.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/input/keyboard/mtk-pmic-keys.c b/drivers/input/keyboard/mtk-pmic-keys.c
+index 6f14318..4a2f2e8 100644
+--- a/drivers/input/keyboard/mtk-pmic-keys.c
++++ b/drivers/input/keyboard/mtk-pmic-keys.c
+@@ -97,13 +97,14 @@ static const struct mtk_pmic_regs mt6357_regs = {
+ 	.keys_regs[MTK_PMIC_PWRKEY_INDEX] =
+ 		MTK_PMIC_KEYS_REGS(MT6357_TOPSTATUS,
+ 				   0x2, MT6357_PSC_TOP_INT_CON0, 0x5,
+-				   MTK_PMIC_PWRKEY_RST),
++				   MTK_PMIC_MT6331_PWRKEY_RST),
+ 	.keys_regs[MTK_PMIC_HOMEKEY_INDEX] =
+ 		MTK_PMIC_KEYS_REGS(MT6357_TOPSTATUS,
+ 				   0x8, MT6357_PSC_TOP_INT_CON0, 0xa,
+-				   MTK_PMIC_HOMEKEY_INDEX),
++				   MTK_PMIC_MT6331_HOMEKEY_RST),
+ 	.pmic_rst_reg = MT6357_TOP_RST_MISC,
+-	.rst_lprst_mask = MTK_PMIC_RST_DU_MASK,
++	.rst_lprst_mask = MTK_PMIC_MT6331_RST_DU_MASK,
++	.key_release_irq = true,
+ };
+ 
+ static const struct mtk_pmic_regs mt6358_regs = {
+-- 
+2.56.1
+

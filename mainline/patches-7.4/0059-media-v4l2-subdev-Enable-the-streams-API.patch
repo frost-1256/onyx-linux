@@ -1,0 +1,29 @@
+From 0371df5b54408e64865fa82310d046c99c6ed894 Mon Sep 17 00:00:00 2001
+From: onyx <onyx@localhost>
+Date: Tue, 22 Dec 2026 17:17:59 +0900
+Subject: [PATCH 60/67] media: v4l2-subdev: Enable the streams API
+
+libcamera reads SENINF's routing through it. Without the routing it sends
+both cameras down the path of the first.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ drivers/media/v4l2-core/v4l2-subdev.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/media/v4l2-core/v4l2-subdev.c b/drivers/media/v4l2-core/v4l2-subdev.c
+index ca77aeb..22dd8e7 100644
+--- a/drivers/media/v4l2-core/v4l2-subdev.c
++++ b/drivers/media/v4l2-core/v4l2-subdev.c
+@@ -56,7 +56,7 @@ struct v4l2_subdev_stream_config {
+  * 'v4l2_subdev_enable_streams_api' to 1 below.
+  */
+ 
+-static bool v4l2_subdev_enable_streams_api;
++static bool v4l2_subdev_enable_streams_api = 1;
+ #endif
+ 
+ /*
+-- 
+2.56.1
+

@@ -1,0 +1,248 @@
+From 9749ca453474d575eedfbc70deb7460d2f2dd8f8 Mon Sep 17 00:00:00 2001
+From: onyx <onyx@localhost>
+Date: Tue, 22 Dec 2026 17:17:59 +0900
+Subject: [PATCH 59/67] media: mediatek: isp: camsv: Write RAW10 as 8-bit Bayer
+
+The packer can drop the two low bits of a 10-bit sensor. libcamera's
+software ISP takes 8-bit Bayer, but not the 14-bit format CAMSV writes
+otherwise. The capture formats of a bus format are now all enumerated.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../media/platform/mediatek/isp/mtk_camsv.h   | 10 ++-
+ .../platform/mediatek/isp/mtk_camsv_hw.c      | 12 ++--
+ .../platform/mediatek/isp/mtk_camsv_hw.h      |  3 +-
+ .../platform/mediatek/isp/mtk_camsv_video.c   | 61 ++++++++++---------
+ 4 files changed, 48 insertions(+), 38 deletions(-)
+
+diff --git a/drivers/media/platform/mediatek/isp/mtk_camsv.h b/drivers/media/platform/mediatek/isp/mtk_camsv.h
+index f8e3245..a879968 100644
+--- a/drivers/media/platform/mediatek/isp/mtk_camsv.h
++++ b/drivers/media/platform/mediatek/isp/mtk_camsv.h
+@@ -30,8 +30,14 @@
+ #define MTK_CAM_CIO_PAD_VIDEO		1U
+ #define MTK_CAM_CIO_NUM_PADS		2U
+ 
++/*
++ * @code: the bus format
++ * @code_10: for 8-bit Bayer, the 10-bit bus format the packer can also reduce
++ *	     to it by dropping the two low bits
++ */
+ struct mtk_cam_format_info {
+ 	u32 code;
++	u32 code_10;
+ 	u32 fourcc;
+ 	u8 bpp;
+ 	u32 w_factor;
+@@ -41,8 +47,6 @@ struct mtk_cam_format_info {
+ 	u32 imgo_stride;
+ };
+ 
+-const struct mtk_cam_format_info *mtk_cam_format_info_by_code(u32 code);
+-
+ 
+ struct mtk_cam_dev_buffer {
+ 	struct vb2_v4l2_buffer v4l2_buf;
+@@ -149,4 +153,6 @@ void mtk_cam_vb2_return_all_buffers(struct mtk_cam_dev *cam,
+ 				    enum vb2_buffer_state state);
+ 
+ 
++u32 mtk_cam_sink_code(struct mtk_cam_dev *cam);
++
+ #endif /* __MTK_CAMSV_H__ */
+diff --git a/drivers/media/platform/mediatek/isp/mtk_camsv_hw.c b/drivers/media/platform/mediatek/isp/mtk_camsv_hw.c
+index 153abcb..9dbeed7 100644
+--- a/drivers/media/platform/mediatek/isp/mtk_camsv_hw.c
++++ b/drivers/media/platform/mediatek/isp/mtk_camsv_hw.c
+@@ -147,17 +147,15 @@ void mtk_camsv_fbc_inc(struct mtk_cam_dev *cam_dev)
+ 
+ void mtk_camsv_setup(struct mtk_cam_dev *cam_dev, unsigned int count,
+ 		     unsigned int num_buffers,
+-		     u32 w, u32 h, u32 bpl, u32 mbus_fmt)
++		     u32 w, u32 h, u32 bpl,
++		     const struct mtk_cam_format_info *fmtinfo, u32 code)
+ {
+ 	const struct mtk_cam_conf *conf = cam_dev->conf;
+-	const struct mtk_cam_format_info *fmtinfo;
+ 	struct mtk_cam_dev_buffer *buf;
+ 	unsigned long flags;
+ 	unsigned int i;
+ 	u32 tmp;
+ 
+-	fmtinfo = mtk_cam_format_info_by_code(mbus_fmt);
+-
+ 	mtk_camsv_tg_write(cam_dev, CAMSV_TG_SEN_MODE, conf->tg_sen_mode);
+ 
+ 	mtk_camsv_tg_write(cam_dev, CAMSV_TG_SEN_GRAB_PXL,
+@@ -188,7 +186,9 @@ void mtk_camsv_setup(struct mtk_cam_dev *cam_dev, unsigned int count,
+ 
+ 	mtk_camsv_write(cam_dev, CAMSV_MODULE_EN,
+ 			  conf->module_en | fmtinfo->module_en_pak);
+-	mtk_camsv_write(cam_dev, CAMSV_FMT_SEL, fmtinfo->fmt_sel);
++	mtk_camsv_write(cam_dev, CAMSV_FMT_SEL,
++			code == fmtinfo->code_10 ? CAMSV_FMT_SEL_TG1_FMT_RAW_10 :
++						   fmtinfo->fmt_sel);
+ 	mtk_camsv_write(cam_dev, CAMSV_PAK, fmtinfo->pak);
+ 
+ 	mtk_camsv_img0_write(cam_dev, CAMSV_IMGO_SV_XSIZE, bpl - 1U);
+@@ -389,7 +389,7 @@ static int mtk_camsv_runtime_resume(struct device *dev)
+ 		/* The CAMSV register bank can lose its contents during system sleep. */
+ 		mtk_camsv_setup(cam_dev, count, vb2_get_num_buffers(&vdev->vbq),
+ 				fmt->width, fmt->height, fmt->plane_fmt[0].bytesperline,
+-				vdev->fmtinfo->code);
++				vdev->fmtinfo, mtk_cam_sink_code(cam_dev));
+ 		if (count)
+ 			mtk_camsv_cmos_vf_hw_enable(cam_dev);
+ 
+diff --git a/drivers/media/platform/mediatek/isp/mtk_camsv_hw.h b/drivers/media/platform/mediatek/isp/mtk_camsv_hw.h
+index 31b73ef..34b5263 100644
+--- a/drivers/media/platform/mediatek/isp/mtk_camsv_hw.h
++++ b/drivers/media/platform/mediatek/isp/mtk_camsv_hw.h
+@@ -9,7 +9,8 @@
+ 
+ void mtk_camsv_setup(struct mtk_cam_dev *cam_dev, unsigned int count,
+ 		     unsigned int num_buffers,
+-		     u32 width, u32 height, u32 bpl, u32 mbus_fmt);
++		     u32 width, u32 height, u32 bpl,
++		     const struct mtk_cam_format_info *fmtinfo, u32 code);
+ void mtk_camsv_update_buffers_add(struct mtk_cam_dev *cam_dev,
+ 				  struct mtk_cam_dev_buffer *buf);
+ void mtk_camsv_cmos_vf_hw_enable(struct mtk_cam_dev *cam_dev);
+diff --git a/drivers/media/platform/mediatek/isp/mtk_camsv_video.c b/drivers/media/platform/mediatek/isp/mtk_camsv_video.c
+index ab5eb99..943ae53 100644
+--- a/drivers/media/platform/mediatek/isp/mtk_camsv_video.c
++++ b/drivers/media/platform/mediatek/isp/mtk_camsv_video.c
+@@ -45,11 +45,15 @@ to_mtk_cam_dev_buffer(struct vb2_buffer *buf)
+  * shifted left by 4 (measured on MT8168, where it matches the packed output
+  * bit for bit). That is V4L2's 14-bit Bayer format. The packed RAW10 of the
+  * packer (4 pixels in 5 bytes, LSB first) has no V4L2 format.
++ *
++ * The packer can also cut RAW10 down to 8 bits. Software ISPs take that as it
++ * is, and it halves the memory they read.
+  */
+ static const struct mtk_cam_format_info mtk_cam_format_info[] = {
+ 	{
+ 		.fourcc = V4L2_PIX_FMT_SBGGR8,
+ 		.code = MEDIA_BUS_FMT_SBGGR8_1X8,
++		.code_10 = MEDIA_BUS_FMT_SBGGR10_1X10,
+ 		.bpp = 8,
+ 		.w_factor = 1,
+ 		.module_en_pak = CAMSV_MODULE_EN_PAK_EN,
+@@ -61,6 +65,7 @@ static const struct mtk_cam_format_info mtk_cam_format_info[] = {
+ 	}, {
+ 		.fourcc = V4L2_PIX_FMT_SGBRG8,
+ 		.code = MEDIA_BUS_FMT_SGBRG8_1X8,
++		.code_10 = MEDIA_BUS_FMT_SGBRG10_1X10,
+ 		.bpp = 8,
+ 		.w_factor = 1,
+ 		.module_en_pak = CAMSV_MODULE_EN_PAK_EN,
+@@ -72,6 +77,7 @@ static const struct mtk_cam_format_info mtk_cam_format_info[] = {
+ 	}, {
+ 		.fourcc = V4L2_PIX_FMT_SGRBG8,
+ 		.code = MEDIA_BUS_FMT_SGRBG8_1X8,
++		.code_10 = MEDIA_BUS_FMT_SGRBG10_1X10,
+ 		.bpp = 8,
+ 		.w_factor = 1,
+ 		.module_en_pak = CAMSV_MODULE_EN_PAK_EN,
+@@ -83,6 +89,7 @@ static const struct mtk_cam_format_info mtk_cam_format_info[] = {
+ 	}, {
+ 		.fourcc = V4L2_PIX_FMT_SRGGB8,
+ 		.code = MEDIA_BUS_FMT_SRGGB8_1X8,
++		.code_10 = MEDIA_BUS_FMT_SRGGB10_1X10,
+ 		.bpp = 8,
+ 		.w_factor = 1,
+ 		.module_en_pak = CAMSV_MODULE_EN_PAK_EN,
+@@ -238,22 +245,6 @@ mtk_cam_format_info_by_fourcc(u32 fourcc)
+ 	return NULL;
+ }
+ 
+-const struct mtk_cam_format_info *
+-mtk_cam_format_info_by_code(u32 code)
+-{
+-	unsigned int i;
+-
+-	for (i = 0; i < ARRAY_SIZE(mtk_cam_format_info); ++i) {
+-		const struct mtk_cam_format_info *info =
+-			&mtk_cam_format_info[i];
+-
+-		if (info->code == code)
+-			return info;
+-	}
+-
+-	return NULL;
+-}
+-
+ static bool mtk_cam_dev_find_fmt(const struct mtk_cam_vdev_desc *desc,
+ 				 u32 format)
+ {
+@@ -398,6 +389,19 @@ void mtk_cam_vb2_return_all_buffers(struct mtk_cam_dev *cam,
+ 	spin_unlock_irqrestore(&cam->buf_list_lock, flags);
+ }
+ 
++/* The format on the bus from SENINF */
++u32 mtk_cam_sink_code(struct mtk_cam_dev *cam)
++{
++	struct v4l2_subdev_state *state;
++	u32 code;
++
++	state = v4l2_subdev_lock_and_get_active_state(&cam->subdev);
++	code = v4l2_subdev_state_get_format(state, MTK_CAM_CIO_PAD_SENINF)->code;
++	v4l2_subdev_unlock_state(state);
++
++	return code;
++}
++
+ static int mtk_cam_vb2_start_streaming(struct vb2_queue *vq,
+ 				       unsigned int count)
+ {
+@@ -416,7 +420,7 @@ static int mtk_cam_vb2_start_streaming(struct vb2_queue *vq,
+ 
+ 	mtk_camsv_setup(cam, count, vb2_get_num_buffers(vq),
+ 			fmt->width, fmt->height, fmt->plane_fmt[0].bytesperline,
+-			vdev->fmtinfo->code);
++			vdev->fmtinfo, mtk_cam_sink_code(cam));
+ 
+ 	/* Enable CMOS and VF */
+ 	mtk_camsv_cmos_vf_hw_enable(cam);
+@@ -734,7 +738,7 @@ static int mtk_cam_vidioc_enum_fmt(struct file *file, void *fh,
+ 				   struct v4l2_fmtdesc *f)
+ {
+ 	struct mtk_cam_video_device *vdev = file_to_mtk_cam_video_device(file);
+-	const struct mtk_cam_format_info *fmtinfo;
++	unsigned int index = f->index;
+ 	unsigned int i;
+ 
+ 	/* If mbus_code is not set enumerate all supported formats. */
+@@ -753,19 +757,18 @@ static int mtk_cam_vidioc_enum_fmt(struct file *file, void *fh,
+ 	 * Otherwise only enumerate supported pixel formats corresponding to
+ 	 * that bus code.
+ 	 */
+-	if (f->index)
+-		return -EINVAL;
++	for (i = 0; i < ARRAY_SIZE(mtk_cam_format_info); ++i) {
++		const struct mtk_cam_format_info *info =
++			&mtk_cam_format_info[i];
+ 
+-	fmtinfo = mtk_cam_format_info_by_code(f->mbus_code);
+-	if (!fmtinfo)
+-		return -EINVAL;
++		if (info->code != f->mbus_code && info->code_10 != f->mbus_code)
++			continue;
++		if (!mtk_cam_dev_find_fmt(vdev->desc, info->fourcc) || index--)
++			continue;
+ 
+-	for (i = 0; i < vdev->desc->num_fmts; ++i) {
+-		if (vdev->desc->fmts[i] == fmtinfo->fourcc) {
+-			f->pixelformat = fmtinfo->fourcc;
+-			f->flags = 0;
+-			return 0;
+-		}
++		f->pixelformat = info->fourcc;
++		f->flags = 0;
++		return 0;
+ 	}
+ 
+ 	return -EINVAL;
+-- 
+2.56.1
+

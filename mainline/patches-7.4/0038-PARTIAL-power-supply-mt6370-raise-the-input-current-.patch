@@ -1,0 +1,88 @@
+From b4650fe46e6bee8e61d03125430558359cf6a276 Mon Sep 17 00:00:00 2001
+From: onyx <onyx@localhost>
+Date: Tue, 22 Dec 2026 16:12:11 +0900
+Subject: [PATCH 38/67] PARTIAL power: supply: mt6370: raise the input current
+ for charging
+
+---
+ drivers/power/supply/mt6370-charger.c | 40 ++++++++++++++++++++++++++-
+ 1 file changed, 39 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/mt6370-charger.c b/drivers/power/supply/mt6370-charger.c
+index 730497d..f4b115c 100644
+--- a/drivers/power/supply/mt6370-charger.c
++++ b/drivers/power/supply/mt6370-charger.c
+@@ -18,6 +18,7 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/power_supply.h>
++#include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/driver.h>
+ #include <linux/workqueue.h>
+@@ -100,8 +101,21 @@ struct mt6370_priv {
+ 	int attach;
+ 	int psy_usb_type;
+ 	bool pwr_rdy;
++	/* Input current from the sibling Type-C port (TCPC) */
++	struct fwnode_handle *tcpc_node;
++	struct notifier_block psy_nb;
++	struct work_struct aicr_work;
++	int typec_ua;
+ };
+ 
++/*
++ * Input current limits: USB 2.0 for an SDP or no detection, and the vendor
++ * kernel's 1.5 A for a BC1.2 charging port or a Type-C source that offers
++ * 1.5 A or more.
++ */
++#define MT6370_AICR_DEFAULT_UA	500000
++#define MT6370_AICR_MAX_UA	1500000
++
+ enum mt6370_usb_status {
+ 	MT6370_USB_STAT_NO_VBUS = 0,
+ 	MT6370_USB_STAT_VBUS_FLOW_IS_UNDER_GOING,
+@@ -306,8 +320,10 @@ static void mt6370_chg_bc12_work_func(struct work_struct *work)
+ bc12_work_func_out:
+ 	mutex_unlock(&priv->attach_lock);
+ 
+-	if (rpt_psy)
++	if (rpt_psy) {
++		queue_work(priv->wq, &priv->aicr_work);
+ 		power_supply_changed(priv->psy);
++	}
+ }
+ 
+ static int mt6370_chg_toggle_cfo(struct mt6370_priv *priv)
+@@ -939,6 +955,28 @@ static int mt6370_chg_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "Failed to init mivr delayed work\n");
+ 
++	ret = devm_work_autocancel(dev, &priv->aicr_work, mt6370_chg_aicr_work_func);
++	if (ret)
++		return dev_err_probe(dev, ret, "Failed to init aicr work\n");
++
++	priv->tcpc_node = device_get_named_child_node(dev->parent, "tcpc");
++	if (priv->tcpc_node) {
++		ret = devm_add_action_or_reset(dev, mt6370_chg_put_tcpc_node,
++					       priv->tcpc_node);
++		if (ret)
++			return ret;
++
++		priv->psy_nb.notifier_call = mt6370_chg_psy_notifier;
++		ret = power_supply_reg_notifier(&priv->psy_nb);
++		if (ret)
++			return dev_err_probe(dev, ret, "Failed to register psy notifier\n");
++
++		ret = devm_add_action_or_reset(dev, mt6370_chg_unregister_psy_notifier,
++					       priv);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = mt6370_chg_init_setting(priv);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret,
+-- 
+2.56.1
+

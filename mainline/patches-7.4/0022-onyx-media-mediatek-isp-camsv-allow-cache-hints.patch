@@ -1,0 +1,30 @@
+From 10f0eeff40255fc1b5faf331a477901fe7f19447 Mon Sep 17 00:00:00 2001
+From: hanaretamae <hanaretamae@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 14:12:59 +0900
+Subject: [PATCH 22/67] onyx: media mediatek isp camsv allow cache hints
+
+onyx patch 0079-media-mediatek-isp-camsv-allow-cache-hints.patch.
+---
+ drivers/media/platform/mediatek/isp/mtk_camsv_video.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/drivers/media/platform/mediatek/isp/mtk_camsv_video.c b/drivers/media/platform/mediatek/isp/mtk_camsv_video.c
+index e26ed41..d840603 100644
+--- a/drivers/media/platform/mediatek/isp/mtk_camsv_video.c
++++ b/drivers/media/platform/mediatek/isp/mtk_camsv_video.c
+@@ -946,6 +946,12 @@ int mtk_cam_video_register(struct mtk_cam_dev *cam)
+ 	vbq->ops = &mtk_cam_vb2_ops;
+ 	vbq->mem_ops = &vb2_dma_contig_memops;
+ 	vbq->buf_struct_size = sizeof(struct mtk_cam_dev_buffer);
++	/*
++	 * CAMSV writes raw frames that a software ISP reads with the CPU:
++	 * let userspace ask for cached (non-coherent) MMAP buffers, which
++	 * vb2 invalidates at dequeue, rather than read uncached memory.
++	 */
++	vbq->allow_cache_hints = 1;
+ 	/*
+ 	 * TODO: The hardware supports SOF interrupts, switch to a SOF
+ 	 * timestamp source would give better accuracy, but first requires
+-- 
+2.56.1
+
