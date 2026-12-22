@@ -1,10 +1,34 @@
-# onyx-linux — postmarketOS on the Amazon Fire HD 8 (2020, `amazon-onyx`)
+# onyx-linux — Linux (Omarchy A & postmarketOS) on the Amazon Fire HD 8 (2020, `amazon-onyx`)
 
-postmarketOS port for the Amazon Fire HD 8 10th Gen (MT8168 + MT6631 consys).
+Linux bringup for the Amazon Fire HD 8 / HD 8 Plus 10th Gen (`amazon-onyx`, MediaTek **MT8168** + **MT6631** CONNSYS, Android **4.14.87** kernel), supporting:
+
+- **Omarchy A (`aarch64` Arch Linux ARM + OpenRC)** — on the `omarchy` branch (`omarchy-ram/`), with both **diskless RAM boot** (via `recovery`) and **standalone eMMC install** (`userdata` / `mmcblk0p19`). See [`omarchy-ram/README.md`](omarchy-ram/README.md) for full build and flashing instructions.
+- **postmarketOS (`jwm` / X11)** — original Alpine/pmOS base (`aports/`).
+- **Orchard Linux upstream RFC** — hardware descriptors (`chips/mt8168.toml`, `platforms/mt8168-onyx.toml`, `devices/amazon-onyx/device.toml`) and bringup docs submitted in [OrchardLinux/orchard#993](https://github.com/OrchardLinux/orchard/pull/993).
 
 ---
 
-## Status
+## Omarchy A (`omarchy` branch) Status
+
+| Subsystem | Status | Notes |
+| --- | --- | --- |
+| Boot (eMMC Standalone) | Working | `boot-omarchy-disk.img` (`kernel-fix11`) on `boot` (`mmcblk0p14`), mounts `/dev/mmcblk0p19` (`25G` ext4), boots in ~15 s with ~2.5 GB free RAM |
+| Boot (RAM / Recovery) | Working | `boot-omarchy-ram.img` on `recovery` (`mmcblk0p15`), USB CDC-NCM (`172.16.42.1`), streams rootfs over HTTP into `tmpfs` + `zram0` |
+| Display (`800x1280`) | Working | MTK `fbdev` (`/dev/fb0`) → `Xorg` (`fbdev`) + `fbkick` (30 Hz `FBIOPAN_DISPLAY`) → `labwc` (`WLR_BACKENDS=x11`, `WLR_RENDERER=pixman`) + `wlr-randr 800x1280` |
+| Touchscreen & Keys | Working | `goodix-ts` (`/dev/input/event3`) via `xf86-input-evdev` (`Mode "Absolute"`, `IgnoreRelativeAxes "true"`, `AutoAddDevices "false"`); keypad on `/dev/input/event1` |
+| Desktop Shell & Apps | Working | Official `omarchy-a` + `omarchy-keyring`, `waybar` (Omarchy palette + touch controls), `fuzzel`, `swaybg` (Omarchy wallpaper), `foot`, `wvkbd-mobintl` toggleable OSK, Firefox |
+| Lockscreen & Sleep | Working | `onyx-powerd` (`KEY_POWER`) toggles backlight `0`/`255` and launches fullscreen GTK3 `GtkLayerShell` (`LAYER_OVERLAY`) PIN lockscreen (`onyx-lock-ui`, SHA-256 hash in `/etc/onyx-lock.sha256`) |
+| Auto-Rotation | Working | BMA255 accelerometer (`/sys/bus/platform/drivers/gsensor/sensordata`) polled by `onyx-autorotate` OpenRC service → `wlr-randr --output X11-1 --transform` |
+| Wi-Fi (`wlan0`) | Working | MT6631 CONNSYS (`wmt_drv.ko`, `wmt_chrdev_wifi.ko`, patched `onyx_shim.ko`, `wlan_drv_gen4m.ko`, `wmtboot init 0x23`), `wpa_supplicant` + `udhcpc`, auto-connect on boot, non-root sockets via `paranoid-net` (`gid 3003`/`3004`) |
+| USB Networking | Working | ConfigFS CDC-NCM (`usb0`, `172.16.42.1/24`), works natively on macOS and Linux |
+| Package Management | Working | `pacman` with `DisableSandbox` (4.14 lacks Landlock) |
+| Audio | Detected | ALSA card `0 [mtsndcard]: mt-snd-card` |
+
+> **Why OpenRC instead of `systemd`?** Arch Linux ARM's `systemd` / `systemd-udevd` (v262) requires syscalls absent in Android 4.14 (`openat2()`, `pidfd_open()`, Landlock). A side-by-side Alpine musl OpenRC (`0.55.1`) init runs at `/sbin/init` cleanly alongside Arch's glibc userspace. For the same reason, `quickshell` stalls on 4.14 (Qt 6.11 `QProcess` / missing `pidfd_open`), so native Wayland `waybar` + `fuzzel` provide the Omarchy shell.
+
+---
+
+## postmarketOS Base Status
 
 **Works**
 
@@ -157,6 +181,15 @@ return 0 without touching registers.
 ## Repository layout
 
 ```
+omarchy-ram/                  Omarchy A (aarch64 + OpenRC) RAM-boot & eMMC port
+  build-ram-boot.py           packs Android v1 boot-omarchy-ram.img (USB-NCM + zram)
+  build-omarchy-ram-rootfs.sh builds trimmed RAM-boot rootfs tarball
+  build-omarchy-disk.sh       builds full eMMC rootfs + boot-omarchy-disk.img
+  stage-omarchy-openrc.py     offline OpenRC + fbdev/labwc + Wi-Fi overlay staging
+  init-ram.sh / init-disk.sh  RAM-boot and eMMC initramfs scripts
+  overlay/                    OpenRC services, Xorg config, lockscreen, autorotate, powerd
+  dtbs/                       5 onyx hardware revision DTBs extracted from vmlinuz
+  README.md                   detailed Omarchy A bringup & flashing guide
 aports/linux-amazon-onyx/     kernel package (config + patches)
 aports/device-amazon-onyx/    device package (init script, NM config, wmtboot)
 tools/wmtboot.c               wmt_loader/wmt_launcher replacement

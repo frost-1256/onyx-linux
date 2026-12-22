@@ -16,7 +16,7 @@ Android **4.14.87** kernel with **OpenRC** — supporting both **diskless RAM bo
 | Display (`800x1280`) | Working | MTK `fbdev` (`/dev/fb0`) → `Xorg` (`fbdev`) + `fbkick` (`FBIOPAN_DISPLAY` 30 Hz) → `labwc` (`WLR_BACKENDS=x11`, `WLR_RENDERER=pixman`) + `wlr-randr 800x1280` |
 | Touchscreen & Buttons | Working | `goodix-ts` (`/dev/input/event3`) via `xf86-input-evdev` with `Mode "Absolute"` + `IgnoreRelativeAxes "true"`; keypad on `/dev/input/event1` |
 | Desktop Shell & Apps | Working | `labwc`, `waybar` + `fuzzel` + `swaybg` (Omarchy Tokyo Night wallpaper & touch menu), `foot`, `wvkbd-mobintl` on-screen keyboard, Firefox |
-| Screen Lock & Sleep | Working | `onyx-powerd` listens for `KEY_POWER` (`/dev/input/event1`), toggles backlight `0`/`255`, and locks with `wvkbd`-compatible `fuzzel --dmenu --password` (`onyx-lockscreen`, SHA-256 PIN in `/etc/onyx-lock.sha256`) |
+| Screen Lock & Sleep | Working | `onyx-powerd` listens for `KEY_POWER` (`/dev/input/event1`), toggles backlight `0`/`255`, and locks with a fullscreen GTK3 `GtkLayerShell` (`LAYER_OVERLAY`) touch PIN pad (`onyx-lock-ui`, SHA-256 PIN in `/etc/onyx-lock.sha256`) |
 | Auto-Rotation | Working | BMA255 accelerometer (`/sys/bus/platform/drivers/gsensor/sensordata`) polled by `onyx-autorotate` OpenRC service → `wlr-randr --output X11-1 --transform` |
 | Wi-Fi (`wlan0`) | Working | MT6631 CONNSYS via `wmt_drv.ko`, `wmt_chrdev_wifi.ko`, patched `onyx_shim.ko`, `wlan_drv_gen4m.ko`, `wmtboot init 0x23`, `wpa_supplicant` + `udhcpc` + auto-connect on boot |
 | USB Networking | Working | ConfigFS CDC-NCM (`usb0`, `172.16.42.1/24`), native on macOS and Linux |
@@ -94,4 +94,4 @@ From the RAM-boot debug shell (`172.16.42.1:23`), format `/dev/mmcblk0p19` (`ext
 
 * **Heavy browsers**: Software rasterization (`--disable-gpu-compositing`) on quad-core Cortex-A53 can peg CPU at 100% under Chromium/Chrome and temporarily starve `labwc`/`fbkick`. Prefer Firefox or lightweight apps.
 * **Never restart `Xorg` live**: On MTK `fbdev`, restarting `Xorg` while running can wedge the framebuffer driver in `D` state; reboot instead.
-* **Orchard Linux descriptors**: Corresponding `platforms/mt8168-onyx.toml`, `chips/mt8168.toml`, and `devices/amazon-onyx/device.toml` descriptors were prepared for Orchard Linux.
+* **Orchard Linux descriptors**: Corresponding `platforms/mt8168-onyx.toml`, `chips/mt8168.toml`, and `devices/amazon-onyx/device.toml` descriptors were submitted upstream in [OrchardLinux/orchard#993](https://github.com/OrchardLinux/orchard/pull/993).
