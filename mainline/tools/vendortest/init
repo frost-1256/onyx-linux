@@ -1,0 +1,37 @@
+#!/bin/busybox sh
+# Temporary vendor-kernel test system: picture on the panel, shell over USB
+# (nc 172.16.42.1 2323). Never mounts a partition. Reboots by itself.
+export PATH=/bin
+/bin/busybox --install -s /bin
+mkdir -p /proc /sys /dev /tmp /config
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs -o mode=755 tmpfs /dev
+mdev -s
+mkdir -p /dev/pts; mount -t devpts devpts /dev/pts
+exec </dev/null >/tmp/init.log 2>&1
+k() { echo "onyxtest: $*"; echo "onyxtest: $*" >/dev/kmsg; }
+echo 7 >/proc/sys/kernel/printk
+k "init $(uname -r)"
+# without a shell connection within 5 minutes, or after 90 minutes: back to postmarketOS
+( sleep 300; [ -e /tmp/alive ] || reboot -f; sleep 5100; reboot -f ) &
+for w in /dev/watchdog*; do [ -c "$w" ] && k "$w" && break; done
+( sleep 2; busybox watchdog -t 5 /dev/watchdog ) &
+echo 90 >/sys/class/leds/lcd-backlight/brightness
+fbshow show /pic.bgra; k "picture: $?"
+mount -t configfs none /config
+g=/config/usb_gadget/g1
+mkdir $g; echo 0x18d1 >$g/idVendor; echo 0xd001 >$g/idProduct
+mkdir $g/strings/0x409; echo onyx >$g/strings/0x409/manufacturer
+echo vendortest >$g/strings/0x409/serialnumber; echo "onyx vendor test" >$g/strings/0x409/product
+f=ncm.usb0; mkdir $g/functions/$f || { f=rndis.usb0; mkdir $g/functions/$f; }
+mkdir -p $g/configs/c.1/strings/0x409; echo net >$g/configs/c.1/strings/0x409/configuration
+ln -s $g/functions/$f $g/configs/c.1/
+n=0; while [ -z "$(ls /sys/class/udc)" ] && [ $n -lt 20 ]; do sleep 1; n=$((n+1)); done
+u=$(ls /sys/class/udc | head -1); k "udc $u function $f"
+echo "$u" >$g/UDC; k "bind $?"
+sleep 1; i=$(cat $g/functions/$f/ifname); k "interface $i"
+ifconfig lo 127.0.0.1; ifconfig "$i" 172.16.42.1 netmask 255.255.255.0 up
+unudhcpd -i "$i" -s 172.16.42.1 -c 172.16.42.2 &
+while :; do nc -l -p 2323 -e /bin/remote; done &
+while :; do sleep 1000; done

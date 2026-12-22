@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# From the rescue U-Boot fastboot (18d1:4ee0): boot the eMMC system once with
+# another DTB / extra arguments / kernel: rescue-boot [dtb in /boot] [extra bootargs] [Image in /boot]
+dtb=${1:-onyx-prev.dtb}; extra=$2; img=${3:-Image}
+s=$(date +%s)
+until lsusb 2>/dev/null | grep -q 18d1:4ee0 || grep -lq 4ee0 /sys/bus/usb/devices/*/idProduct 2>/dev/null; do
+	[ $(($(date +%s) - s)) -lt 900 ] || { echo "no U-Boot fastboot"; exit 1; }; sleep 1
+done
+sleep 1; date +%T; echo "U-Boot fastboot found"
+run() { echo "> $1"; timeout 20 fastboot oem run:"$1" 2>&1 | tail -2; }
+run 'part number mmc 0 userdata p'
+run "load mmc 0:\${p} \${kernel_addr_r} /boot/$img"
+run "load mmc 0:\${p} \${fdt_addr_r} /boot/$dtb"
+run "setenv bootargs console=tty0 root=PARTLABEL=userdata rootwait rw loglevel=7 log_buf_len=4M net.ifnames=0 panic=10 $extra"
+echo "> booti"; timeout 6 fastboot oem run:'booti ${kernel_addr_r} - ${fdt_addr_r}' 2>&1 | tail -2
+date +%T

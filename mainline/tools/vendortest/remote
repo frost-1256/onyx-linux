@@ -1,0 +1,3 @@
+#!/bin/sh
+: >/tmp/alive
+exec sh 2>&1
