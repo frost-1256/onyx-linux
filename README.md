@@ -4,7 +4,7 @@ postmarketOS port for the Amazon Fire HD 8 10th Gen (MT8168 + MT6631 consys).
 
 There are two ports here:
 
-- **[`mainline/`](mainline/README.md)**: Linux 6.18 with GPU acceleration and
+- **[`mainline/`](mainline/README.md)**: Linux 7.4 with GPU acceleration and
   Phosh (Wayland), started by U-Boot ([`uboot/`](uboot)).
 - `aports/`, `tools/`: Amazon's 4.14 kernel with X11 on the framebuffer. The
   rest of this file is about this one.
@@ -226,7 +226,7 @@ aports/linux-amazon-onyx/     kernel package (config + patches)
 aports/device-amazon-onyx/    device package (init script, NM config, wmtboot)
 tools/wmtboot.c               wmt_loader/wmt_launcher replacement
 tools/stpbt-bridge.c          Bluetooth: /dev/stpbt <-> BlueZ (vhci)
-mainline/                     Linux 6.18 + Phosh port: DTS, patches, rootfs, tools
+mainline/                     Linux 7.4 + Phosh port: DTS, patches, rootfs, tools
 uboot/                        U-Boot for onyx, started by the stock LK
 build-x11-zip.py              builds the flashable pmOS zip
 pack-boot.py                  boot image packing
