@@ -1,0 +1,24 @@
+diff --git a/drivers/gpu/drm/mediatek/mtk_drm_drv.c b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
+index a94c51a83..c4c012211 100644
+--- a/drivers/gpu/drm/mediatek/mtk_drm_drv.c
++++ b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
+@@ -4,6 +4,7 @@
+  * Author: YT SHEN <yt.shen@mediatek.com>
+  */
+ 
++#include <linux/aperture.h>
+ #include <linux/component.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -670,6 +671,11 @@ static int mtk_drm_bind(struct device *dev)
+ 	if (ret < 0)
+ 		goto err_free;
+ 
++	/* Take over from simpledrm on the framebuffer the bootloader left */
++	ret = aperture_remove_all_conflicting_devices("mediatekdrmfb");
++	if (ret < 0)
++		goto err_deinit;
++
+ 	ret = drm_dev_register(drm, 0);
+ 	if (ret < 0)
+ 		goto err_deinit;
