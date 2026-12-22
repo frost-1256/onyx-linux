@@ -19,7 +19,10 @@ for g in video render input audio netdev plugdev pipewire; do addgroup user "$g"
 for s in mdev hwdrivers; do rc-update -q del "$s" sysinit 2>/dev/null || true; done
 for s in udev udev-trigger udev-settle; do rc-update -q add "$s" sysinit; done
 rc-update -q add udev-postmount default
-for s in dbus elogind networkmanager bluetooth; do rc-update -q add "$s" default; done
+for s in dbus elogind networkmanager bluetooth iio-sensor-proxy; do rc-update -q add "$s" default; done
+
+# 90_onyx.gschema.override (the file is there before the schemas are)
+glib-compile-schemas /usr/share/glib-2.0/schemas
 
 # The sound server starts with the login (openrc-user-pam). Its mixer settings
 # are the UCM profile /usr/share/alsa/ucm2/conf.d/amazon-onyx.

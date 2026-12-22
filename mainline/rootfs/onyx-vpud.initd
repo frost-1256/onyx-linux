@@ -1,0 +1,34 @@
+#!/sbin/openrc-run
+# MediaTek's video codec daemon (setup-vpud), for the hardware decoders and
+# the H.264 encoder in /dev/video*. Without it GStreamer decodes in software.
+description="MediaTek video codec daemon"
+supervisor=supervise-daemon
+command=/usr/lib/vpud/run-vpud
+output_log=/var/log/vpud.log
+error_log=/var/log/vpud.log
+respawn_delay=2
+respawn_max=10
+respawn_period=60
+
+depend() {
+	need localmount
+	after udev-settle modules
+	before greetd
+}
+
+start_pre() {
+	if [ ! -e /dev/vcu ]; then
+		ewarn "No /dev/vcu: this kernel has no driver for the video codecs"
+		return 1
+	fi
+	# Mesa up to at least 26.3.2 eats all memory when it shows the decoders'
+	# tiled frames: they need the fixed build in /usr/local/lib (mainline/mesa).
+	# After an update of Mesa it is not used any more.
+	for f in /usr/lib/libgallium-*.so; do
+		if [ ! -e "/usr/local/lib/${f##*/}" ]; then
+			ewarn "No fixed ${f##*/} in /usr/local/lib: videos are decoded in software"
+			return 1
+		fi
+	done
+	: > "$output_log"
+}

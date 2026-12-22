@@ -1,0 +1,15 @@
+#!/bin/sh
+# MediaTek's codec daemon is a glibc program and takes the SoC from the first
+# "compatible" of the device tree only: give it its own libraries and, in a
+# mount namespace of its own, the SoC's name there. It parses whatever video
+# is played: no network, and no rights but for /dev/vcu.
+d=/usr/lib/vpud
+chown vpud:vpud /dev/vcu && chmod 600 /dev/vcu || exit 1
+echo -300 > /proc/self/oom_score_adj
+ulimit -r 99	# its threads are realtime ones
+exec unshare -m -n -i sh -c '
+	mount --make-rprivate /
+	mount --bind "$0/compatible" /proc/device-tree/compatible &&
+	cd / &&
+	exec setpriv --reuid vpud --regid vpud --clear-groups --no-new-privs --bounding-set=-all --inh-caps=-all \
+		"$0/ld-linux-aarch64.so.1" --library-path "$0" "$0/vpud" "$@"' "$d" "$@"

@@ -1,0 +1,11 @@
+# Automatic rotation starts switched off; the rotate button in Phosh's quick
+# settings switches it on and off.
+[org.gnome.settings-daemon.peripherals.touchscreen]
+orientation-lock=true
+
+# Sleep after 15 minutes without use on battery, never while charging (also on
+# the login screen). The power button wakes the tablet.
+[org.gnome.settings-daemon.plugins.power]
+sleep-inactive-ac-type='nothing'
+sleep-inactive-battery-type='suspend'
+sleep-inactive-battery-timeout=900
