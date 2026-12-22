@@ -1,0 +1,91 @@
+From 2e18749a45956bb25441247eca1347ccde963054 Mon Sep 17 00:00:00 2001
+From: onyx <onyx@localhost>
+Date: Tue, 22 Dec 2026 20:12:53 +0900
+Subject: [PATCH] onyx: wlan: report a new association to the firmware's power
+ management at once
+
+The driver told the firmware's power management about an association
+(CMD_ID_INDICATE_PM_BSS_CONNECTED) only when the first beacon of the
+access point had reached it. Until then the firmware turns the receiver
+off whenever the driver hands it the ownership, even with power save
+disabled, so it usually misses the beacons, too. The station then hears
+little more than what follows its own transmissions within milliseconds,
+for up to about 20 seconds after joining, and DHCP times out.
+
+In a trace, the receiver counted about 48 idle slots per second until
+the command was sent, 17 seconds after joining, and 65536 (always on)
+soon after it.
+
+Send the command right after the association, with the DTIM period from
+the scan or 1. The first beacon still brings the final values.
+
+Joining with DHCP, same boot, alternating: 3 of 6 failed within 40 s
+without this and one took 33 s; with it 6 of 6 took 2.8 to 6.0 s.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../wlan/core/gen4m/mgmt/ais_fsm.c            | 34 +++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/onyx/mtk_connectivity_module/wlan/core/gen4m/mgmt/ais_fsm.c b/onyx/mtk_connectivity_module/wlan/core/gen4m/mgmt/ais_fsm.c
+index b8f68af..3e71626 100644
+--- a/onyx/mtk_connectivity_module/wlan/core/gen4m/mgmt/ais_fsm.c
++++ b/onyx/mtk_connectivity_module/wlan/core/gen4m/mgmt/ais_fsm.c
+@@ -3226,6 +3226,36 @@ void aisFsmStateAbort(IN struct ADAPTER *prAdapter,
+ 
+ }				/* end of aisFsmStateAbort() */
+ 
++/*----------------------------------------------------------------------------*/
++/*!
++ * @brief Tell the firmware's power management about a new association at once.
++ *
++ *        Until it knows the association, the firmware keeps the receiver off
++ *        whenever the driver gives it the ownership, whatever the power save
++ *        mode is. scanProcessBeaconAndProbeResp() reports the association only
++ *        with the first beacon, which a sleeping receiver may miss for many
++ *        seconds. Use the DTIM period from the scan if there is one, else 1
++ *        (wake up for every beacon). ucDTIMPeriod stays 0, so the first beacon
++ *        still brings the final values.
++ *
++ * @param[in] ucBssIndex             Index of the BSS_INFO_T
++ *
++ * @return (none)
++ */
++/*----------------------------------------------------------------------------*/
++static void aisIndicatePmJoined(IN struct ADAPTER *prAdapter,
++				IN uint8_t ucBssIndex)
++{
++	struct BSS_INFO *prAisBssInfo = aisGetAisBssInfo(prAdapter, ucBssIndex);
++	struct BSS_DESC *prBssDesc = aisGetTargetBssDesc(prAdapter, ucBssIndex);
++
++	prAisBssInfo->ucDTIMPeriod = 1;
++	if (prBssDesc && prBssDesc->ucDTIMPeriod)
++		prAisBssInfo->ucDTIMPeriod = prBssDesc->ucDTIMPeriod;
++	nicPmIndicateBssConnected(prAdapter, ucBssIndex);
++	prAisBssInfo->ucDTIMPeriod = 0;
++}
++
+ /*----------------------------------------------------------------------------*/
+ /*!
+  * @brief This function will handle the Join Complete Event from SAA FSM
+@@ -3604,6 +3634,8 @@ enum ENUM_AIS_STATE aisFsmJoinCompleteAction(IN struct ADAPTER *prAdapter,
+ 					FALSE,
+ 					ucBssIndex);
+ 
++				aisIndicatePmJoined(prAdapter, ucBssIndex);
++
+ 				if (prAdapter->rWifiVar.ucTpTestMode ==
+ 				    ENUM_TP_TEST_MODE_THROUGHPUT)
+ 					nicEnterTPTestMode(prAdapter,
+@@ -6100,6 +6132,8 @@ void aisUpdateBssInfoForRoamingAP(IN struct ADAPTER *prAdapter,
+ 	 */
+ 	aisIndicationOfMediaStateToHost(prAdapter, MEDIA_STATE_CONNECTED,
+ 					FALSE, ucBssIndex);
++
++	aisIndicatePmJoined(prAdapter, ucBssIndex);
+ }				/* end of aisFsmRoamingUpdateBss() */
+ 
+ #endif /* CFG_SUPPORT_ROAMING */
+-- 
+2.56.1
+

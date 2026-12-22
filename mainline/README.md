@@ -17,7 +17,7 @@ Unlocked bootloader required; back up the eMMC first.
 |---|---|
 | Display, backlight, touch, buttons, rotation | works |
 | GPU | works, panfrost on Mali-G52 (OpenGL ES, Phosh/phoc) |
-| Wi-Fi | works, with the vendor modules (see below). Joining a network can take 30 to 50 s or fail: for some seconds after joining, the tablet misses much of what is sent to it. Same with 6.18; cause not known |
+| Wi-Fi | works, with the vendor modules (see below). Joining a network takes about 3 s, 10 of 10 times. 6.18 does not have the fix (`patches-7.4/0067`): there it can take 30 to 50 s or fail |
 | Bluetooth | `hci0` comes up; pairing a device is not tested |
 | Speaker, microphone, volume keys | sound card present on 7.4; listened to on 6.18 only |
 | Headphone jack | detected as a sound control; not tested with a plug |

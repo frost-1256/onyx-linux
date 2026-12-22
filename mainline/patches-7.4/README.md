@@ -3,7 +3,7 @@
 For Linux 7.4 from kernel.org with the `onyx/` directory of
 `hanaretamae/android_kernel_amazon_mt8168` (4e764795313e, which has the vendor
 Wi-Fi and Bluetooth modules) copied into it. Apply in order with `git apply`;
-0051, 0052 and 0063 change files in `onyx/`.
+0051, 0052, 0063 and 0067 change files in `onyx/`.
 
 | Patches | What |
 |---|---|
@@ -16,6 +16,7 @@ Wi-Fi and Bluetooth modules) copied into it. Apply in order with `git apply`;
 | 0064 | No M4U faults at boot: the bootloader's framebuffer is mapped before translation starts. |
 | 0065 | USB no longer blocks suspend. |
 | 0066 | One boot of eight had no display: the OVL's clock was gated while it was still reading the bootloader's framebuffer. |
+| 0067 | Wi-Fi heard almost nothing for up to 20 s after joining, so DHCP was slow or failed: the driver told the firmware about the association only after the first beacon, and the receiver slept until then. |
 
 Checked by applying them to the two public trees: the result is the source of
 the kernel that runs on the test tablet.
