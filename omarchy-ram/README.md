@@ -16,7 +16,8 @@ Android **4.14.87** kernel with **OpenRC** — supporting both **diskless RAM bo
 | Display (`800x1280`) | Working | MTK `fbdev` (`/dev/fb0`) → `Xorg` (`fbdev`) + `fbkick` (`FBIOPAN_DISPLAY` 30 Hz) → `labwc` (`WLR_BACKENDS=x11`, `WLR_RENDERER=pixman`) + `wlr-randr 800x1280` |
 | Touchscreen & Buttons | Working | `goodix-ts` (`/dev/input/event3`) via `xf86-input-evdev` with `Mode "Absolute"` + `IgnoreRelativeAxes "true"`; keypad on `/dev/input/event1` |
 | Desktop Shell & Apps | Working | `labwc`, `waybar` + `fuzzel` + `swaybg` (Omarchy Tokyo Night wallpaper & touch menu), `foot`, `wvkbd-mobintl` on-screen keyboard, Firefox |
-| Screen Lock & Sleep | Working | `onyx-powerd` listens for `KEY_POWER` (`/dev/input/event1`), toggles backlight `0`/`255`, and locks with `wvkbd`-compatible `fuzzel --dmenu --password` (`onyx-lockscreen`) |
+| Screen Lock & Sleep | Working | `onyx-powerd` listens for `KEY_POWER` (`/dev/input/event1`), toggles backlight `0`/`255`, and locks with `wvkbd`-compatible `fuzzel --dmenu --password` (`onyx-lockscreen`, SHA-256 PIN in `/etc/onyx-lock.sha256`) |
+| Auto-Rotation | Working | BMA255 accelerometer (`/sys/bus/platform/drivers/gsensor/sensordata`) polled by `onyx-autorotate` OpenRC service → `wlr-randr --output X11-1 --transform` |
 | Wi-Fi (`wlan0`) | Working | MT6631 CONNSYS via `wmt_drv.ko`, `wmt_chrdev_wifi.ko`, patched `onyx_shim.ko`, `wlan_drv_gen4m.ko`, `wmtboot init 0x23`, `wpa_supplicant` + `udhcpc` + auto-connect on boot |
 | USB Networking | Working | ConfigFS CDC-NCM (`usb0`, `172.16.42.1/24`), native on macOS and Linux |
 | Battery & Charging | Working | `/sys/class/power_supply/battery` (`status`, `capacity`) |

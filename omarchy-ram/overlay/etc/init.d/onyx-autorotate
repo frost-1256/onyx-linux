@@ -1,0 +1,6 @@
+#!/sbin/openrc-run
+description="BMA255 accelerometer auto-rotation daemon for amazon-onyx"
+command="/usr/local/bin/onyx-autorotate"
+command_background=true
+pidfile="/run/onyx-autorotate.pid"
+depend() { need localmount; after omarchy-session; }

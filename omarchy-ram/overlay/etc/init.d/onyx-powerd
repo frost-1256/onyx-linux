@@ -1,0 +1,6 @@
+#!/sbin/openrc-run
+description="Amazon Fire HD 8 Power button screen-off and wvkbd lock daemon"
+command="/usr/local/bin/onyx-powerd"
+command_background=true
+pidfile="/run/onyx-powerd.pid"
+depend() { need localmount; after omarchy-session; }

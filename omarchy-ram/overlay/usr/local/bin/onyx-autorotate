@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""BMA255 accelerometer auto-rotation daemon for Amazon Fire HD 8 (2020, onyx)."""
+import os
+import subprocess
+import time
+
+ACC_ACTIVE = "/sys/class/sensor/m_acc_misc/accactive"
+ACC_DATA = "/sys/bus/platform/drivers/gsensor/sensordata"
+LOCK_FILE = "/run/onyx-rotation-lock"
+THRESHOLD = 5500  # ~0.56g in mm/s^2 (1g ~= 9800)
+
+try:
+    with open(ACC_ACTIVE, "w") as f:
+        f.write("1\n")
+except Exception:
+    pass
+
+current = None
+pending = None
+pending_count = 0
+
+
+def apply_transform(t: str) -> None:
+    cmd = (
+        f"export HOME=/home/tablet XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0; "
+        f"wlr-randr --output X11-1 --transform {t}"
+    )
+    subprocess.run(
+        ["su", "-s", "/bin/sh", "tablet", "-c", cmd],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+while True:
+    time.sleep(0.5)
+    if os.path.exists(LOCK_FILE) or not os.path.exists("/run/user/1000/wayland-0"):
+        continue
+    try:
+        raw = open(ACC_DATA).read().strip().split()
+        if len(raw) < 3:
+            continue
+        x, y, z = int(raw[0]), int(raw[1]), int(raw[2])
+    except Exception:
+        continue
+
+    ax, ay = abs(x), abs(y)
+    if ax < THRESHOLD and ay < THRESHOLD:
+        continue
+
+    if ay >= ax:
+        want = "normal" if y > 0 else "180"
+    else:
+        want = "90" if x > 0 else "270"
+
+    if want == current:
+        pending = None
+        pending_count = 0
+        continue
+
+    if want == pending:
+        pending_count += 1
+    else:
+        pending = want
+        pending_count = 1
+
+    if pending_count >= 2:
+        apply_transform(want)
+        current = want
+        pending = None
+        pending_count = 0

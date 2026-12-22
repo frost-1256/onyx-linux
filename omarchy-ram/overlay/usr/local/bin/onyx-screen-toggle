@@ -1,0 +1,11 @@
+#!/bin/sh
+# Toggle backlight off + arm wvkbd lockscreen, or wake backlight to 255.
+BL=/sys/class/leds/lcd-backlight/brightness
+CUR=$(cat "$BL" 2>/dev/null || echo 255)
+if [ "$CUR" -gt 0 ]; then
+  printf '0' > "$BL" 2>/dev/null || true
+  [ -f /run/onyx-locked ] || /usr/local/bin/onyx-lockscreen >/tmp/onyx-lock.log 2>&1 &
+else
+  printf '255' > "$BL" 2>/dev/null || true
+  [ -w /sys/class/graphics/fb0/blank ] && printf '0' > /sys/class/graphics/fb0/blank 2>/dev/null || true
+fi

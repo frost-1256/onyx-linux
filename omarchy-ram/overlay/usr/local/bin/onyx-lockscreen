@@ -1,0 +1,36 @@
+#!/bin/sh
+# Touch-friendly wvkbd + fuzzel lockscreen.
+# Set your PIN hash on the device with:
+#   printf '%s\n' '<YOUR_PIN>' | sha256sum | awk '{print $1}' > /etc/onyx-lock.sha256 && chmod 600 /etc/onyx-lock.sha256
+LOCKFILE=/run/onyx-locked
+[ -f "$LOCKFILE" ] && exit 0
+touch "$LOCKFILE"
+trap 'rm -f "$LOCKFILE"' EXIT
+
+show_kb() {
+  WPID=$(pgrep -f wvkbd | head -n 1)
+  [ -n "$WPID" ] && kill -USR2 "$WPID" 2>/dev/null || true
+}
+hide_kb() {
+  WPID=$(pgrep -f wvkbd | head -n 1)
+  [ -n "$WPID" ] && kill -USR1 "$WPID" 2>/dev/null || true
+}
+
+EXPECT=$(cat /etc/onyx-lock.sha256 2>/dev/null || true)
+[ -n "$EXPECT" ] || exit 0
+
+PROMPT="PIN: "
+while :; do
+  while [ "$(cat /sys/class/leds/lcd-backlight/brightness 2>/dev/null || echo 255)" -eq 0 ]; do
+    sleep 0.2
+  done
+  show_kb
+  PW=$(su -s /bin/sh tablet -c "export HOME=/home/tablet XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0; fuzzel --dmenu --password='*' --lines=0 --width=22 --anchor=top --y-margin=180 --prompt='$PROMPT' </dev/null" 2>/dev/null)
+  GOT=$(printf '%s\n' "$PW" | sha256sum | awk '{print $1}')
+  if [ -n "$PW" ] && [ "$GOT" = "$EXPECT" ]; then
+    hide_kb
+    rm -f "$LOCKFILE"
+    exit 0
+  fi
+  PROMPT="Wrong PIN: "
+done
