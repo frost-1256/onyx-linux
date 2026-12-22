@@ -1,0 +1,35 @@
+From c3cee40e4aadca90b831f76d61d0ab441c8fcc28 Mon Sep 17 00:00:00 2001
+From: onyx <onyx@localhost>
+Date: Tue, 22 Dec 2026 20:51:37 +0900
+Subject: [PATCH] onyx: wlan: log warnings and state changes only by default
+
+At the INFO level the driver writes about 25 lines per second into the
+kernel log, and only a log of 4 MiB (19 MiB with its index) kept the boot
+messages. The INFO messages can be switched on again with
+"echo 0xff:0x2f > /proc/net/wlan/dbgLevel".
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ onyx/mtk_connectivity_module/wlan/core/gen4m/include/debug.h | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/onyx/mtk_connectivity_module/wlan/core/gen4m/include/debug.h b/onyx/mtk_connectivity_module/wlan/core/gen4m/include/debug.h
+index e20f441..894570d 100644
+--- a/onyx/mtk_connectivity_module/wlan/core/gen4m/include/debug.h
++++ b/onyx/mtk_connectivity_module/wlan/core/gen4m/include/debug.h
+@@ -113,10 +113,10 @@ extern uint32_t get_wifi_standalone_log_mode(void);
+ 	(DBG_CLASS_ERROR | \
+ 	DBG_CLASS_WARN | \
+ 	DBG_CLASS_STATE | \
+-	DBG_CLASS_EVENT | \
+-	DBG_CLASS_INFO)
++	DBG_CLASS_EVENT)
+ #define DBG_LOG_LEVEL_MORE \
+ 	(DBG_LOG_LEVEL_DEFAULT | \
++	DBG_CLASS_INFO | \
+ 	DBG_CLASS_TRACE)
+ #define DBG_LOG_LEVEL_EXTREME \
+ 	(DBG_LOG_LEVEL_MORE | \
+-- 
+2.56.1
+
