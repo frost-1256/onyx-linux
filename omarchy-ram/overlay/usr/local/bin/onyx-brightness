@@ -1,0 +1,44 @@
+#!/bin/sh
+# Backlight brightness control for Amazon Fire HD 8 (2020, onyx).
+# Usage: onyx-brightness [get|up|down|cycle|set <10..100>]
+set -eu
+
+BL="/sys/class/leds/lcd-backlight/brightness"
+MAX=255
+MIN=25
+
+[ -r "$BL" ] || exit 0
+CUR=$(cat "$BL" 2>/dev/null || echo 255)
+PCT=$(( CUR * 100 / MAX ))
+
+set_val() {
+	v=$1
+	[ "$v" -lt "$MIN" ] && v=$MIN
+	[ "$v" -gt "$MAX" ] && v=$MAX
+	printf '%d' "$v" > "$BL"
+}
+
+case "${1:-get}" in
+	get)
+		echo "${PCT}%"
+		;;
+	up)
+		set_val $(( CUR + 38 ))
+		;;
+	down)
+		set_val $(( CUR - 38 ))
+		;;
+	cycle)
+		if [ "$PCT" -lt 45 ]; then
+			set_val 160
+		elif [ "$PCT" -lt 85 ]; then
+			set_val 255
+		else
+			set_val 77
+		fi
+		;;
+	set)
+		p="${2:-100}"
+		set_val $(( p * MAX / 100 ))
+		;;
+esac

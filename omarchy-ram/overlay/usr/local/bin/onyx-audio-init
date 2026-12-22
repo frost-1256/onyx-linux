@@ -1,0 +1,68 @@
+#!/bin/sh
+# Initialize MT8168 / MT6357 ALSA permissions and audio routing on Amazon Fire HD 8 (2020, onyx).
+# Usage: onyx-audio-init [init|speakers|headphones]
+set -eu
+
+MODE="${1:-init}"
+
+# Fix /dev/snd permissions when running without udevd.
+if [ -d /dev/snd ]; then
+	chgrp audio /dev/snd/* 2>/dev/null || true
+	chmod 660 /dev/snd/* 2>/dev/null || true
+fi
+
+command -v amixer >/dev/null 2>&1 || exit 0
+
+route_base() {
+	amixer -c 0 cset name="O03 I05 Switch" on >/dev/null 2>&1 || true
+	amixer -c 0 cset name="O04 I06 Switch" on >/dev/null 2>&1 || true
+	amixer -c 0 cset name="INT ADDA O03_O04 Switch" on >/dev/null 2>&1 || true
+}
+
+route_speakers() {
+	route_base
+	amixer -c 0 cset name="Audio_Amp_L_Switch" Off >/dev/null 2>&1 || true
+	amixer -c 0 cset name="Audio_Amp_R_Switch" Off >/dev/null 2>&1 || true
+	amixer -c 0 cset name="AU_HPL Switch" off >/dev/null 2>&1 || true
+	amixer -c 0 cset name="AU_HPR Switch" off >/dev/null 2>&1 || true
+	amixer -c 0 cset name="HP_L Output Switch" off >/dev/null 2>&1 || true
+	amixer -c 0 cset name="HP_R Output Switch" off >/dev/null 2>&1 || true
+	amixer -c 0 cset name="AU_LOL Switch" on >/dev/null 2>&1 || true
+	amixer -c 0 cset name="HP_L Spk Output Switch" on >/dev/null 2>&1 || true
+	amixer -c 0 cset name="HP_R Spk Output Switch" on >/dev/null 2>&1 || true
+	amixer -c 0 cset name="Ext_Speaker_Amp_Switch" On >/dev/null 2>&1 || true
+	amixer -c 0 cset name="Speaker_Amp_Switch" On >/dev/null 2>&1 || true
+	amixer -c 0 cset name="Ext_Speaker_PGA_Gain" 14dB >/dev/null 2>&1 || true
+	amixer -c 0 cset name="Lineout_PGAL_GAIN" 0Db >/dev/null 2>&1 || true
+	amixer -c 0 cset name="Lineout_PGAR_GAIN" 0Db >/dev/null 2>&1 || true
+}
+
+route_headphones() {
+	route_base
+	amixer -c 0 cset name="Ext_Speaker_Amp_Switch" Off >/dev/null 2>&1 || true
+	amixer -c 0 cset name="Speaker_Amp_Switch" Off >/dev/null 2>&1 || true
+	amixer -c 0 cset name="AU_LOL Switch" off >/dev/null 2>&1 || true
+	amixer -c 0 cset name="HP_L Spk Output Switch" off >/dev/null 2>&1 || true
+	amixer -c 0 cset name="HP_R Spk Output Switch" off >/dev/null 2>&1 || true
+	amixer -c 0 cset name="AU_HPL Switch" on >/dev/null 2>&1 || true
+	amixer -c 0 cset name="AU_HPR Switch" on >/dev/null 2>&1 || true
+	amixer -c 0 cset name="HP_L Output Switch" on >/dev/null 2>&1 || true
+	amixer -c 0 cset name="HP_R Output Switch" on >/dev/null 2>&1 || true
+	amixer -c 0 cset name="Audio_Amp_L_Switch" On >/dev/null 2>&1 || true
+	amixer -c 0 cset name="Audio_Amp_R_Switch" On >/dev/null 2>&1 || true
+	amixer -c 0 cset name="Headset_PGAL_GAIN" 0Db >/dev/null 2>&1 || true
+	amixer -c 0 cset name="Headset_PGAR_GAIN" 0Db >/dev/null 2>&1 || true
+}
+
+case "$MODE" in
+	speakers) route_speakers ;;
+	headphones) route_headphones ;;
+	init|*)
+		# Check if headphones are already plugged in at boot.
+		if amixer -c 0 cget name="Headphone Plugged In" 2>/dev/null | grep -q "values=1"; then
+			route_headphones
+		else
+			route_speakers
+		fi
+		;;
+esac

@@ -128,6 +128,14 @@ session_config=\"\$XDG_RUNTIME_DIR/omarchy-xdg-config\"
 mkdir -p \"\$session_config/labwc\"
 export XDG_CONFIG_DIRS=\"\$HOME/.local/state/omarchy/xdg-config:\$session_config:\${XDG_CONFIG_DIRS:-/etc/xdg}\"
 
+# Start PipeWire audio stack for the desktop user (no systemd --user under OpenRC).
+(
+  /usr/bin/pipewire >/tmp/pipewire.log 2>&1 &
+  sleep 0.5
+  /usr/bin/pipewire-pulse >/tmp/pipewire-pulse.log 2>&1 &
+  /usr/bin/wireplumber >/tmp/wireplumber.log 2>&1 &
+) &
+
 # Resize wlroots X11 output from default 1024x768 to onyx native 800x1280 once wayland-0 appears
 (
   i=0
@@ -137,6 +145,8 @@ export XDG_CONFIG_DIRS=\"\$HOME/.local/state/omarchy/xdg-config:\$session_config
   done
   sleep 0.3
   WAYLAND_DISPLAY=wayland-0 wlr-randr --output X11-1 --custom-mode 800x1280 2>/dev/null || true
+  WAYLAND_DISPLAY=wayland-0 swaybg -i /usr/share/omarchy/themes/tokyo-night/backgrounds/6-oma-cityscape.jpg -m fill >/dev/null 2>&1 &
+  WAYLAND_DISPLAY=wayland-0 waybar >/tmp/waybar.log 2>&1 &
 ) &
 
 exec /usr/bin/labwc -m

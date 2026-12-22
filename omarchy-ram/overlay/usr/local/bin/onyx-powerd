@@ -1,26 +1,99 @@
 #!/usr/bin/env python3
-"""Power-button sleep/wake and lockscreen daemon for Amazon Fire HD 8 (2020, onyx)."""
+"""Hardware buttons, headphone jack, and smart cover daemon for Amazon Fire HD 8 (2020, onyx)."""
+import os
+import select
 import struct
 import subprocess
 import time
 
-DEV = "/dev/input/event1"
 FMT = "llHHi"
 SIZE = struct.calcsize(FMT)
 EV_KEY = 1
+EV_SW = 5
+
+KEY_VOLUMEDOWN = 114
+KEY_VOLUMEUP = 115
 KEY_POWER = 116
 
-press_ts = 0.0
-with open(DEV, "rb") as f:
+SW_LID = 0
+SW_HEADPHONE_INSERT = 2
+SW_MICROPHONE_INSERT = 4
+
+DEV_JACK = "/dev/input/event0"   # ACCDET
+DEV_KPD = "/dev/input/event1"    # mtk-kpd (power + volume keys)
+DEV_HALL = "/dev/input/event2"   # odm:hall_sensors (smart cover)
+
+
+def adjust_volume(delta):
+    cmd = (
+        "XDG_RUNTIME_DIR=/run/user/1000 "
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
+        f"wpctl set-mute @DEFAULT_AUDIO_SINK@ 0; "
+        "XDG_RUNTIME_DIR=/run/user/1000 "
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
+        f"wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ {delta}"
+    )
+    subprocess.Popen(["su", "-s", "/bin/sh", "tablet", "-c", cmd])
+
+
+def screen_state():
+    try:
+        with open("/sys/class/leds/lcd-backlight/brightness") as f:
+            return int(f.read().strip()) > 0
+    except Exception:
+        return True
+
+
+def main():
+    fds = {}
+    for role, path in (("jack", DEV_JACK), ("kpd", DEV_KPD), ("hall", DEV_HALL)):
+        if os.path.exists(path):
+            try:
+                fds[os.open(path, os.O_RDONLY | os.O_NONBLOCK)] = role
+            except OSError:
+                pass
+
+    if not fds:
+        time.sleep(5)
+        return
+
+    power_press_ts = 0.0
     while True:
-        data = f.read(SIZE)
-        if len(data) < SIZE:
-            time.sleep(0.1)
-            continue
-        sec, usec, etype, code, val = struct.unpack(FMT, data)
-        if etype == EV_KEY and code == KEY_POWER:
-            now = sec + usec / 1e6
-            if val == 1:
-                press_ts = now
-            elif val == 0 and (now - press_ts) < 1.5:
-                subprocess.Popen(["/usr/local/bin/onyx-screen-toggle"])
+        readable, _, _ = select.select(list(fds.keys()), [], [], 5.0)
+        for fd in readable:
+            role = fds[fd]
+            while True:
+                try:
+                    data = os.read(fd, SIZE)
+                except BlockingIOError:
+                    break
+                if len(data) < SIZE:
+                    break
+                sec, usec, etype, code, val = struct.unpack(FMT, data)
+                now = sec + usec / 1e6
+
+                if role == "kpd" and etype == EV_KEY:
+                    if code == KEY_POWER:
+                        if val == 1:
+                            power_press_ts = now
+                        elif val == 0 and (now - power_press_ts) < 1.5:
+                            subprocess.Popen(["/usr/local/bin/onyx-screen-toggle"])
+                    elif code == KEY_VOLUMEUP and val in (1, 2):
+                        adjust_volume("5%+")
+                    elif code == KEY_VOLUMEDOWN and val in (1, 2):
+                        adjust_volume("5%-")
+
+                elif role == "jack" and etype == EV_SW and code in (SW_HEADPHONE_INSERT, SW_MICROPHONE_INSERT):
+                    mode = "headphones" if val else "speakers"
+                    subprocess.Popen(["/usr/local/bin/onyx-audio-init", mode])
+
+                elif role == "hall" and etype == EV_SW and code == SW_LID:
+                    is_on = screen_state()
+                    if val == 1 and is_on:
+                        subprocess.Popen(["/usr/local/bin/onyx-screen-toggle"])
+                    elif val == 0 and not is_on:
+                        subprocess.Popen(["/usr/local/bin/onyx-screen-toggle"])
+
+
+if __name__ == "__main__":
+    main()

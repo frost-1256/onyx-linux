@@ -22,7 +22,9 @@ Linux bringup for the Amazon Fire HD 8 / HD 8 Plus 10th Gen (`amazon-onyx`, Medi
 | Wi-Fi (`wlan0`) | Working | MT6631 CONNSYS (`wmt_drv.ko`, `wmt_chrdev_wifi.ko`, patched `onyx_shim.ko`, `wlan_drv_gen4m.ko`, `wmtboot init 0x23`), `wpa_supplicant` + `udhcpc`, auto-connect on boot, non-root sockets via `paranoid-net` (`gid 3003`/`3004`) |
 | USB Networking | Working | ConfigFS CDC-NCM (`usb0`, `172.16.42.1/24`), works natively on macOS and Linux |
 | Package Management | Working | `pacman` with `DisableSandbox` (4.14 lacks Landlock) |
-| Audio | Detected | ALSA card `0 [mtsndcard]: mt-snd-card` |
+| Audio | Working | MT8168/MT6357 ALSA (`mt-snd-card`) + `onyx-audio` OpenRC service + static PipeWire sink/source (`10-onyx-alsa.conf`) + `pipewire-pulse` + `pipewire-alsa`; auto-switches speakers ↔ 3.5mm headphones via `ACCDET` |
+| Bluetooth | Hardware OK (BlueZ needs `CONFIG_BT` kernel) | MT6631 `bt_drv.ko` + `/dev/stpbt` verified (`HCI Reset -> 040e0401030c00`); `onyx-bluetooth` + `onyx-bt-bridge` (`/dev/stpbt <-> /dev/vhci`) staged and `CONFIG_BT` / `CONFIG_BT_HCIVHCI=y` enabled in `config-amazon-onyx.aarch64` |
+| Hardware Keys & Sensors | Working | `onyx-powerd` handles Power (sleep/wake/lock), Volume Up/Down (`wpctl`), 3.5mm headphone jack (`ACCDET`), and magnetic cover (`odm:hall_sensors`); `onyx-brightness` + Waybar `☀` / `VOL` controls |
 
 > **Why OpenRC instead of `systemd`?** Arch Linux ARM's `systemd` / `systemd-udevd` (v262) requires syscalls absent in Android 4.14 (`openat2()`, `pidfd_open()`, Landlock). A side-by-side Alpine musl OpenRC (`0.55.1`) init runs at `/sbin/init` cleanly alongside Arch's glibc userspace. For the same reason, `quickshell` stalls on 4.14 (Qt 6.11 `QProcess` / missing `pidfd_open`), so native Wayland `waybar` + `fuzzel` provide the Omarchy shell.
 

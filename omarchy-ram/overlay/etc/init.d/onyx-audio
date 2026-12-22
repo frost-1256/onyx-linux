@@ -1,0 +1,13 @@
+#!/sbin/openrc-run
+description="Initialize MT8168 ALSA permissions and speaker/headphone routing"
+
+depend() {
+	need localmount
+	before omarchy-session
+}
+
+start() {
+	ebegin "Configuring onyx audio (mt-snd-card)"
+	/usr/local/bin/onyx-audio-init init
+	eend $?
+}

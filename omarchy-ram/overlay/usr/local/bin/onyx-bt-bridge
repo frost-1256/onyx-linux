@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""MT6631 Bluetooth (/dev/stpbt) init and /dev/vhci BlueZ HCI bridge for amazon-onyx."""
+import os
+import select
+import signal
+import subprocess
+import sys
+import time
+
+STPBT = "/dev/stpbt"
+VHCI = "/dev/vhci"
+BT_MOD = f"/lib/modules/{os.uname().release}/vendor/bt_drv.ko"
+HCI_RESET = b"\x01\x03\x0c\x00"
+
+
+def ensure_bt_drv():
+    if os.path.exists(STPBT):
+        return True
+    if os.path.exists(BT_MOD):
+        subprocess.run(["insmod", BT_MOD], check=False)
+        for _ in range(20):
+            if os.path.exists(STPBT):
+                return True
+            time.sleep(0.1)
+    return os.path.exists(STPBT)
+
+
+def probe_hci_reset(fd):
+    os.write(fd, HCI_RESET)
+    r, _, _ = select.select([fd], [], [], 3.0)
+    if not r:
+        return None
+    return os.read(fd, 64)
+
+
+def main():
+    if not ensure_bt_drv():
+        print("onyx-bt-bridge: /dev/stpbt unavailable (load wmt_drv + bt_drv first)", file=sys.stderr)
+        return 1
+
+    stp_fd = os.open(STPBT, os.O_RDWR)
+    resp = probe_hci_reset(stp_fd)
+    if resp and resp.startswith(b"\x04\x0e\x04\x01\x03\x0c\x00"):
+        print("onyx-bt-bridge: MT6631 HCI Reset OK (040e0401030c00)", flush=True)
+    else:
+        print(f"onyx-bt-bridge: unexpected HCI Reset response: {resp!r}", file=sys.stderr, flush=True)
+
+    if not os.path.exists(VHCI):
+        print(
+            "onyx-bt-bridge: /dev/vhci not present (kernel built without CONFIG_BT_HCIVHCI=y); "
+            "MT6631 BT controller verified ready on /dev/stpbt.",
+            flush=True,
+        )
+        os.close(stp_fd)
+        return 0
+
+    vhci_fd = os.open(VHCI, os.O_RDWR | os.O_NONBLOCK)
+    # Register primary BR/EDR+LE HCI controller (HCI_VENDOR_PKT=0xff, HCI_PRIMARY=0x00)
+    os.write(vhci_fd, b"\xff\x00")
+    print("onyx-bt-bridge: bridged /dev/stpbt <-> /dev/vhci (BlueZ hci0 active)", flush=True)
+
+    stop = False
+
+    def handle_sig(_s, _f):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    try:
+        while not stop:
+            r, _, _ = select.select([stp_fd, vhci_fd], [], [], 1.0)
+            if stp_fd in r:
+                pkt = os.read(stp_fd, 4096)
+                if pkt:
+                    os.write(vhci_fd, pkt)
+            if vhci_fd in r:
+                pkt = os.read(vhci_fd, 4096)
+                if pkt and pkt[0] != 0xFF:
+                    os.write(stp_fd, pkt)
+    finally:
+        os.close(vhci_fd)
+        os.close(stp_fd)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -21,7 +21,9 @@ Android **4.14.87** kernel with **OpenRC** — supporting both **diskless RAM bo
 | Wi-Fi (`wlan0`) | Working | MT6631 CONNSYS via `wmt_drv.ko`, `wmt_chrdev_wifi.ko`, patched `onyx_shim.ko`, `wlan_drv_gen4m.ko`, `wmtboot init 0x23`, `wpa_supplicant` + `udhcpc` + auto-connect on boot |
 | USB Networking | Working | ConfigFS CDC-NCM (`usb0`, `172.16.42.1/24`), native on macOS and Linux |
 | Battery & Charging | Working | `/sys/class/power_supply/battery` (`status`, `capacity`) |
-| Audio | Detected | ALSA card `0 [mtsndcard]: mt-snd-card` |
+| Audio | Working | MT8168/MT6357 ALSA (`mt-snd-card`) + `onyx-audio` OpenRC service + static PipeWire sink/source (`10-onyx-alsa.conf`), `pipewire-pulse`, `pipewire-alsa`, auto speaker ↔ 3.5mm headphone switching (`ACCDET`), hardware volume keys |
+| Bluetooth | Hardware OK (BlueZ needs `CONFIG_BT` kernel) | MT6631 `bt_drv.ko` + `/dev/stpbt` verified (`HCI Reset -> 040e0401030c00`); `onyx-bluetooth` + `onyx-bt-bridge` (`/dev/stpbt <-> /dev/vhci`) installed and `CONFIG_BT` / `CONFIG_BT_HCIVHCI=y` enabled in `config-amazon-onyx.aarch64` |
+| Brightness & Cover | Working | `onyx-brightness` + Waybar `☀` control; `onyx-powerd` watches `odm:hall_sensors` (`SW_LID`) for magnetic cover sleep/wake |
 | `pacman` | Working | Requires `DisableSandbox` in `/etc/pacman.conf` (4.14 has no Landlock) + `pacman-key --init` / `--populate archlinuxarm archlinux` |
 
 ---

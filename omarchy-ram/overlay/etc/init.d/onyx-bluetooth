@@ -1,0 +1,33 @@
+#!/sbin/openrc-run
+description="MT6631 Bluetooth driver & BlueZ VHCI bridge"
+
+depend() {
+	need mtk-wifi dbus
+}
+
+start() {
+	ebegin "Initializing MT6631 Bluetooth"
+	if [ -c /dev/vhci ]; then
+		start-stop-daemon --start --background --make-pidfile \
+			--pidfile /run/onyx-bt-bridge.pid \
+			--stdout /var/log/onyx-bt-bridge.log \
+			--stderr /var/log/onyx-bt-bridge.log \
+			--exec /usr/local/bin/onyx-bt-bridge
+		sleep 0.5
+		if [ -x /usr/lib/bluetooth/bluetoothd ]; then
+			start-stop-daemon --start --background --make-pidfile \
+				--pidfile /run/bluetoothd.pid \
+				--exec /usr/lib/bluetooth/bluetoothd -- --experimental
+		fi
+	else
+		/usr/local/bin/onyx-bt-bridge >/var/log/onyx-bt-bridge.log 2>&1 || true
+	fi
+	eend 0
+}
+
+stop() {
+	ebegin "Stopping MT6631 Bluetooth"
+	start-stop-daemon --stop --pidfile /run/bluetoothd.pid 2>/dev/null || true
+	start-stop-daemon --stop --pidfile /run/onyx-bt-bridge.pid 2>/dev/null || true
+	eend 0
+}
