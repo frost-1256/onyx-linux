@@ -51,7 +51,7 @@ while True:
     if ay >= ax:
         want = "normal" if y > 0 else "180"
     else:
-        want = "90" if x > 0 else "270"
+        want = "270" if x > 0 else "90"
 
     if want == current:
         pending = None
