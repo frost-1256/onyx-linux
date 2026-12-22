@@ -33,6 +33,12 @@ LK only starts large images, so `uboot/wrap-lineage.py` puts U-Boot at the end
 of a LineageOS kernel image. A second U-Boot in the recovery partition only
 offers fastboot, as a way back in.
 
+U-Boot shows a boot screen for two seconds and starts Linux. A volume key
+pressed while it is shown opens the boot menu (previous kernel, SD card,
+fastboot, restart, power off): volume keys move, power selects. Do not hold a
+volume key at power-on, LK takes it: up is recovery, down is LK's own fastboot.
+The screens are `uboot/board/ui.c`; `uboot/ui-preview.c` draws them on the PC.
+
 ## Building
 
 Written for a NixOS host (`nix-shell` brings the compilers).
@@ -68,6 +74,8 @@ mainline/tools/rescue-boot dtb.test "rootwait=20" Image.test
 ```
 
 The default stays as it is, so a plain reboot goes back if the test fails.
+A new U-Boot can be tried the same way, from RAM and without flashing:
+`uboot/ramtest u-boot.bin`.
 
 ## Things that cost time
 

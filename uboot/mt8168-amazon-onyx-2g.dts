@@ -69,6 +69,13 @@
 	};
 };
 
+/* Volume up is the only key on the SoC keypad (board/menu.c reads it). */
+&keypad {
+	pinctrl-0 = <&keypad_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
 &mmc0 {
 	bus-width = <8>;
 	cap-mmc-highspeed;
@@ -107,6 +114,14 @@
 };
 
 &pio {
+	keypad_pins: keypad-pins {
+		pins {
+			pinmux = <MT8365_PIN_24_KPCOL0__FUNC_KPCOL0>;
+			input-enable;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+	};
+
 	mmc0_default_pins: mmc0-default-pins {
 		clk-pins {
 			pinmux = <MT8365_PIN_99_MSDC0_CLK__FUNC_MSDC0_CLK>;

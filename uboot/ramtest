@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# From the rescue U-Boot fastboot (18d1:4ee0): start another u-boot.bin from
+# RAM once, without flashing it: uboot/ramtest <u-boot.bin>
+set -eu
+bin=$1; s=$(date +%s)
+until grep -lq 4ee0 /sys/bus/usb/devices/*/idProduct 2>/dev/null; do
+	[ $(($(date +%s) - s)) -lt 90 ] || { echo "no U-Boot fastboot"; exit 1; }; sleep 1
+done
+sleep 1; date +%T; echo "U-Boot fastboot found"
+size=$(printf 0x%x "$(stat -c%s "$bin")")
+timeout 20 fastboot stage "$bin"
+timeout 10 fastboot oem run:"cp.b 0x60400000 0x40080000 $size"
+timeout 10 fastboot oem run:"cmp.b 0x60400000 0x40080000 $size"
+echo "> booti"; timeout 6 fastboot oem run:'booti 0x40080000 - ${fdtcontroladdr}' 2>&1 | tail -2
+date +%T

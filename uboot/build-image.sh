@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build U-Boot for onyx and wrap it as a boot/recovery image for the stock LK.
 # BOOTCMD in the environment replaces the default boot command (for a rescue
-# image: BOOTCMD="fastboot usb 0").
+# image: BOOTCMD="onyxmenu fastboot").
 # Usage: uboot/build-image.sh <u-boot tree> <lineage Image> <pvt1_1 dtb> <ramdisk> <out.img>
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
