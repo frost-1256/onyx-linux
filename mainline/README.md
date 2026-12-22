@@ -73,6 +73,36 @@ Not automated yet, done by hand on the test tablet:
   `rootfs/`. The MT6631 **firmware is not included**; take it from your own
   tablet's vendor partition.
 
+## Tuned for this tablet
+
+`build.sh` adds `onyx-tuned.config` to the configuration: only what four
+Cortex-A53 and this board need, 39-bit addresses, multi-generation LRU, no
+memory cgroups, and `-mtune=cortex-a53`. `GENERIC=1` leaves it out. The DTS also
+gives Linux 54 MiB that nothing used (the audio DSP's reservation and a hole
+below the TEE), and the root filesystem has compressed swap (zram, LZ4).
+Medians on the test tablet, against the same 7.4 without all this:
+
+| | |
+|---|---|
+| Memory | 1805 instead of 1725 MB in total, about 113 MB more available |
+| Kernel image | 18.7 instead of 27.9 MB |
+| fork / starting a program | 44 % / 23 % less time |
+| system call / open and close a file / new memory | 15 % / 26 % / 31 % less time |
+| Firefox start with five 200 MB programs in the background | 4 to 5 s and none killed, instead of 10 to 14 s and three killed (mostly zram) |
+| Firefox alone | only 1 to 3 % faster |
+
+The price: no security modules (`CONFIG_SECURITY=n`), no 32-bit programs, no
+memory limits per service, and no drivers for most hardware that is not in the
+tablet. Keep a generic kernel as the menu's "previous kernel": that entry is the
+label `onyx-prev` in `extlinux.conf`.
+
+**Not solved:** in two boots of this kernel udevd died 1.4 s after the start,
+and `udev-settle` then waited for its full two minutes before the boot went on.
+Both came right after a test that writes to the TEE's protected memory; 14 boots
+in a row without that test were good. Whether the test, the kernel or eudev is
+to blame is not known. `/etc/conf.d/udev-settle` now limits the wait to 15 s;
+that has not been seen at work in such a boot yet.
+
 ## Video codecs and Mesa
 
 The hardware codecs need MediaTek's daemon `vpud`, which is proprietary and not

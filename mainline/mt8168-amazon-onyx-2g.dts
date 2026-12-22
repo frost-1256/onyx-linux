@@ -50,6 +50,15 @@
 		reg = <0 0x40000000 0 0x73000000>;
 	};
 
+	/*
+	 * The rest below the TEE's part, which ignores writes from Linux
+	 * (0xb4e40000 up to the framebuffer).
+	 */
+	memory@b3000000 {
+		device_type = "memory";
+		reg = <0 0xb3000000 0 0x1e00000>;
+	};
+
 	reserved-memory {
 		/delete-node/ mtee-ree;
 		/delete-node/ mtee-mem;
@@ -70,6 +79,9 @@
 		};
 	};
 };
+
+/* Nothing here starts the audio DSP: its 24 MiB are ordinary memory. */
+/delete-node/ &adsp_reserved;
 
 /*
  * The panel of this unit (LK passes lcm=1-jd9365d_wxga_dsi_vdo_fiti_tah_tg_

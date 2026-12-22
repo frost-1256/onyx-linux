@@ -22,9 +22,9 @@ tar -xzf "$tarball" -C "$R"
 cp /etc/resolv.conf "$R/etc/resolv.conf"
 run() { proot -q qemu-aarch64 -r "$R" -b /nix -b /dev -b /proc -b /sys -w / /usr/bin/env PATH=/usr/sbin:/usr/bin:/sbin:/bin "$@"; }
 run /sbin/apk update
-run /sbin/apk add alpine-base busybox-extras openssh e2fsprogs e2fsprogs-extra doas util-linux-misc kbd
+run /sbin/apk add alpine-base busybox-extras openssh e2fsprogs e2fsprogs-extra doas util-linux-misc kbd zram-init
 for s in devfs dmesg mdev hwdrivers; do run /sbin/rc-update add $s sysinit; done
-for s in modules sysctl hostname bootmisc syslog networking; do run /sbin/rc-update add $s boot; done
+for s in modules sysctl zram-init hostname bootmisc syslog networking; do run /sbin/rc-update add $s boot; done
 for s in sshd local; do run /sbin/rc-update add $s default; done
 for s in mount-ro killprocs savecache; do run /sbin/rc-update add $s shutdown; done
 echo onyx > "$R/etc/hostname"
@@ -37,6 +37,9 @@ install -m644 "$here/rootfs/udhcpd-usb0.conf" "$R/etc/udhcpd-usb0.conf"
 install -Dm755 "$here/rootfs/reboot-pmos" "$R/usr/local/sbin/reboot-pmos"
 install -Dm755 "$here/rootfs/setup-phosh.sh" "$R/usr/local/sbin/setup-phosh"
 install -Dm644 "$here/rootfs/50-onyx-panic.conf" "$R/etc/sysctl.d/50-onyx-panic.conf"
+install -Dm644 "$here/rootfs/60-onyx-memory.conf" "$R/etc/sysctl.d/60-onyx-memory.conf"
+install -Dm644 "$here/rootfs/zram-init.confd" "$R/etc/conf.d/zram-init"
+printf "# A crashed udevd would otherwise hold the boot for two minutes\nudev_settle_timeout=15\n" > "$R/etc/conf.d/udev-settle"
 install -Dm755 "$here/rootfs/onyx-bootlog.initd" "$R/etc/init.d/onyx-bootlog"
 install -Dm644 "$here/rootfs/90_onyx.gschema.override" "$R/usr/share/glib-2.0/schemas/90_onyx.gschema.override"
 install -Dm755 "$here/rootfs/setup-vpud.sh" "$R/usr/local/sbin/setup-vpud"
@@ -58,7 +61,7 @@ timeout 1
 label onyx
 	kernel /boot/Image
 	fdt /boot/mt8168-amazon-onyx-2g.dtb
-	append console=tty0 root=PARTLABEL=pmos_root rootwait rw loglevel=7 log_buf_len=4M net.ifnames=0 panic=10 oops=panic
+	append console=tty0 root=PARTLABEL=pmos_root rootwait rw loglevel=7 thp_anon=64K:always net.ifnames=0 panic=10 oops=panic
 X
 rm -f "$R/etc/resolv.conf"
 rm -f "$img" "$img.raw"

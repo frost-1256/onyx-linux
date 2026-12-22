@@ -1,0 +1,12 @@
+# /etc/conf.d/zram-init: compressed swap in memory instead of killed programs.
+# 1280 MiB of typical browser memory take about 610 MiB with LZ4. Zstandard
+# would take 400, but costs this CPU two to three times as much time.
+load_on_start=yes
+# Nothing to save when the system goes down
+unload_on_stop=no
+num_devices=1
+type0=swap
+flag0=100
+size0=1280
+algo0=lz4
+labl0=zram_swap
