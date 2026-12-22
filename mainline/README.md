@@ -40,9 +40,12 @@ of a LineageOS kernel image. A second U-Boot in the recovery partition only
 offers fastboot, as a way back in.
 
 U-Boot shows a boot screen for two seconds and starts Linux. A volume key
-pressed while it is shown opens the boot menu (previous kernel, SD card,
-fastboot, restart, power off): volume keys move, power selects. Do not hold a
-volume key at power-on, LK takes it: up is recovery, down is LK's own fastboot.
+pressed while it is shown opens the boot menu (previous kernel, SD card, U-Boot
+fastboot, LK fastboot, restart, power off): volume keys move, power selects.
+U-Boot's fastboot flashes the SD card, LK's the eMMC. "LK fastboot" writes
+`bootonce-bootloader` to the misc partition and restarts; this needs an LK with
+kaeru. Do not hold a volume key at power-on, LK takes it: up is recovery, down is
+LK's own fastboot.
 The screens are `uboot/board/ui.c`; `uboot/ui-preview.c` draws them on the PC.
 
 ## Building

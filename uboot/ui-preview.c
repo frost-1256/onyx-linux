@@ -34,6 +34,8 @@ int main(void)
 	save("boot.ppm");
 	ui_menu(fb, v, MENU_LINUX, NULL);
 	save("menu.ppm");
+	ui_menu(fb, v, MENU_LK, NULL);
+	save("menu-lk.ppm");
 	ui_menu(fb, v, MENU_SD, "Could not start from SD card");
 	save("failed.ppm");
 	ui_fastboot(fb, v);

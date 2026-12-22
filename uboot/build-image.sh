@@ -7,7 +7,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 u=$(realpath "$1"); kernel=$(realpath "$2"); dtb=$(realpath "$3"); rd=$(realpath "$4"); out=$(realpath -m "$5")
 "$here/prepare.sh" "$u"
-nix-shell "$here/shell.nix" --run "set -e; cd '$u'; make -s O=out onyx_defconfig; if [ -n \"\${BOOTCMD:-}\" ]; then scripts/config --file out/.config --set-str BOOTCOMMAND \"\$BOOTCMD\"; fi; make -s O=out -j$(nproc)"
+nix-shell "$here/shell.nix" --run "set -e; cd '$u'; make -s O=out onyx_defconfig; if [ -n \"\${BOOTCMD:-}\" ]; then scripts/config --file out/.config --set-str BOOTCOMMAND \"\$BOOTCMD\"; fi; make -s O=out LOCALVERSION= -j$(nproc)"
 tmp=$(mktemp); tramp=$(mktemp -d); trap 'rm -rf "$tmp" "$tramp"' EXIT
 nix-shell "$here/shell.nix" --run "set -e; \${CROSS_COMPILE}as -o '$tramp/t.o' '$here/fbtest/tramp.S'; \${CROSS_COMPILE}objcopy -O binary -j .text '$tramp/t.o' '$tramp/tramp.bin'"
 "$here/wrap-lineage.py" "$kernel" "$tramp/tramp.bin" "$u/out/u-boot.bin" "$tmp"

@@ -272,6 +272,8 @@ void ui_boot(u32 *fb, const char *version, const char *from)
 	ui_progress(fb, 1, 1);
 }
 
+#define MENU_CARD_H	78
+
 void ui_menu(u32 *fb, const char *version, int sel, const char *note)
 {
 	static const struct {
@@ -280,7 +282,8 @@ void ui_menu(u32 *fb, const char *version, int sel, const char *note)
 		[MENU_LINUX] = { "Start Linux", "Default kernel on eMMC", "EMMC" },
 		[MENU_PREV] = { "Previous kernel", "Kernel before the last update", "FALLBACK" },
 		[MENU_SD] = { "Boot from SD card", "System on the microSD card", "SD" },
-		[MENU_FASTBOOT] = { "Fastboot", "Flash from a PC over USB", "USB" },
+		[MENU_FASTBOOT] = { "U-Boot fastboot", "SD card and kernel tests over USB", "USB" },
+		[MENU_LK] = { "LK fastboot", "Restart to flash the eMMC over USB", "LK" },
 		[MENU_RESTART] = { "Restart", "Reset the tablet", "RESET" },
 		[MENU_OFF] = { "Power off", "Turn the tablet off", "OFF" },
 	};
@@ -291,16 +294,16 @@ void ui_menu(u32 *fb, const char *version, int sel, const char *note)
 	text(fb, CARD_X, 520, note ? note : "BOOT MENU",
 	     note ? COL_BADGE_WARN : COL_ACCENT, 2);
 	for (i = 0; i < MENU_COUNT; i++) {
-		int y = 554 + i * (92 + 18);
+		int y = 554 + i * (MENU_CARD_H + 14);
 		bool on = i == sel;
 
-		card(fb, CARD_X, y, CARD_W, 92, on ? COL_CARD_SEL : COL_CARD,
+		card(fb, CARD_X, y, CARD_W, MENU_CARD_H, on ? COL_CARD_SEL : COL_CARD,
 		     on ? COL_ACCENT : COL_CARD_BORDER, on ? 2 : 1);
 		if (on)
-			fill(fb, CARD_X + 2, y + 10, 6, 72, COL_ACCENT);
-		text(fb, CARD_X + 28, y + 18, items[i].title, COL_TEXT, 3);
-		text(fb, CARD_X + 28, y + 56, items[i].desc, COL_MUTED, 2);
-		pill(fb, CARD_X + CARD_W - 24, y + 35, items[i].tag,
+			fill(fb, CARD_X + 2, y + 10, 6, MENU_CARD_H - 20, COL_ACCENT);
+		text(fb, CARD_X + 28, y + 13, items[i].title, COL_TEXT, 3);
+		text(fb, CARD_X + 28, y + 48, items[i].desc, COL_MUTED, 2);
+		pill(fb, CARD_X + CARD_W - 24, y + (MENU_CARD_H - 22) / 2, items[i].tag,
 		     on ? COL_ACCENT_DIM : COL_BADGE_BG, on ? COL_TEXT : COL_MUTED);
 	}
 }

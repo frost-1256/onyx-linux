@@ -6,6 +6,7 @@
  * a volume key meanwhile opens the menu. (Keys held at power-on never get
  * here: LK takes them for its recovery and fastboot modes.)
  */
+#include <bcb.h>
 #include <command.h>
 #include <console.h>
 #include <cpu_func.h>
@@ -218,6 +219,18 @@ static bool run_fastboot(void)
 	return !ret;
 }
 
+/*
+ * LK starts its own fastboot once when the misc partition says so. It clears
+ * the command itself. Returns only if that could not be written.
+ */
+static void restart_to_lk_fastboot(void)
+{
+	if (!bcb_find_partition_and_load("mmc", 0, "misc") &&
+	    !bcb_set(BCB_FIELD_COMMAND, "bootonce-bootloader") &&
+	    !bcb_store())
+		run_command("reset", 0);
+}
+
 static void menu(const char *note)
 {
 	struct keys keys;
@@ -248,6 +261,10 @@ static void menu(const char *note)
 		case MENU_FASTBOOT:
 			if (!run_fastboot())
 				note = "Fastboot could not start";
+			break;
+		case MENU_LK:
+			restart_to_lk_fastboot();
+			note = "LK fastboot could not start";
 			break;
 		case MENU_RESTART:
 			run_command("reset", 0);
@@ -301,6 +318,10 @@ static int do_onyxmenu(struct cmd_tbl *cmdtp, int flag, int argc,
 	keys_init();
 
 	if (argc > 1) {
+		if (!strcmp(argv[1], "lk")) {
+			restart_to_lk_fastboot();
+			return CMD_RET_FAILURE;
+		}
 		if (strcmp(argv[1], "fastboot"))
 			return CMD_RET_USAGE;
 		run_fastboot();
@@ -314,4 +335,5 @@ static int do_onyxmenu(struct cmd_tbl *cmdtp, int flag, int argc,
 
 U_BOOT_CMD(onyxmenu, 2, 0, do_onyxmenu, "boot screen and boot menu",
 	   "- start Linux, or open the menu when a volume key is pressed\n"
-	   "onyxmenu fastboot - start fastboot, then the menu");
+	   "onyxmenu fastboot - start fastboot, then the menu\n"
+	   "onyxmenu lk - restart into LK's fastboot");

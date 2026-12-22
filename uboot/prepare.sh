@@ -22,3 +22,7 @@ config MTK_LK_PAYLOAD
 config LNX_KRNL_IMG_TEXT_OFFSET_BASE
 	default 0x40000000 if MTK_LK_PAYLOAD
 K
+# The name that "fastboot devices" shows next to the serial number
+sed -i 's/fastboot_name\[\] = "Android Fastboot"/fastboot_name[] = "U-Boot Fastboot"/' \
+	"$u/drivers/usb/gadget/f_fastboot.c"
+grep -q '"U-Boot Fastboot"' "$u/drivers/usb/gadget/f_fastboot.c"
