@@ -1,25 +1,50 @@
 #!/sbin/openrc-run
 description="Android paranoid-network groups (CONFIG_ANDROID_PARANOID_NETWORK)"
 
-# This kernel is the Android 4.14 kernel with CONFIG_ANDROID_PARANOID_NETWORK=y.
+# The stock Android 4.14 kernel ships with CONFIG_ANDROID_PARANOID_NETWORK=y.
 # socket(AF_INET) fails with EACCES unless the caller is in group 3003 (inet);
-# AF_PACKET needs 3004 (net_raw). The Alpine/postmarketOS user database has no
-# such groups, so every application run as the desktop user (uid 10000) got
-# "socket(AF_INET,1,0): Permission denied" while root worked.
+# AF_PACKET needs 3004 (net_raw). Works on both Alpine/postmarketOS (addgroup)
+# and Arch Linux ARM / Omarchy (groupadd/usermod).
 
 depend() {
 	need localmount
-	before networkmanager
+	before networkmanager dbus omarchy-session
+}
+
+ensure_group() {
+	_gid=$1
+	_name=$2
+	if getent group "$_gid" >/dev/null 2>&1; then
+		return 0
+	fi
+	if command -v groupadd >/dev/null 2>&1; then
+		groupadd -g "$_gid" "$_name" 2>/dev/null || true
+	elif command -v addgroup >/dev/null 2>&1; then
+		addgroup -g "$_gid" "$_name" 2>/dev/null || true
+	else
+		printf '%s:x:%s:\n' "$_name" "$_gid" >> /etc/group
+	fi
+}
+
+add_user_to_group() {
+	_user=$1
+	_group=$2
+	id "$_user" >/dev/null 2>&1 || return 0
+	if command -v usermod >/dev/null 2>&1; then
+		usermod -aG "$_group" "$_user" 2>/dev/null || true
+	elif command -v addgroup >/dev/null 2>&1; then
+		addgroup "$_user" "$_group" 2>/dev/null || true
+	fi
 }
 
 start() {
 	ebegin "Ensuring Android network groups (inet/net_raw)"
-	getent group 3003 >/dev/null 2>&1 || addgroup -g 3003 inet
-	getent group 3004 >/dev/null 2>&1 || addgroup -g 3004 net_raw
-	# every regular user needs AF_INET (and raw sockets for ping/dhcp tools)
-	for u in $(awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' /etc/passwd); do
-		addgroup "$u" inet 2>/dev/null
-		addgroup "$u" net_raw 2>/dev/null
+	ensure_group 3003 inet
+	ensure_group 3004 net_raw
+	# Every regular user (including Omarchy's 'tablet' user) plus network daemons
+	for u in tablet greeter dbus networkmanager $(awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' /etc/passwd); do
+		add_user_to_group "$u" inet
+		add_user_to_group "$u" net_raw
 	done
 	eend 0
 }

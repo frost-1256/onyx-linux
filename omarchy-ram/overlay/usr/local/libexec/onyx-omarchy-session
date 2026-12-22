@@ -1,0 +1,146 @@
+#!/bin/sh
+# Launch Omarchy A (labwc + wlroots 0.20) on Amazon Fire HD 8 (2020) / onyx
+# under OpenRC without DRM/KMS or systemd.
+#
+# Bridges the three onyx 4.14.87 gaps:
+#   1. No /dev/dri: runs Xorg on MTK fbdev (/dev/fb0), then runs labwc inside
+#      Xorg via wlroots' X11 backend (WLR_BACKENDS=x11, WLR_RENDERER=pixman).
+#   2. No systemd/logind: creates XDG_RUNTIME_DIR and a private session
+#      dbus-daemon for the desktop user ('tablet').
+#   3. No openat2(): puts /usr/local/bin first in PATH so bwrap-shim handles
+#      glycin image loaders.
+
+set -eu
+
+USER_NAME="${OMARCHY_USER:-tablet}"
+DISPLAY_NUM="${OMARCHY_DISPLAY:-:0}"
+VT_ARG="${OMARCHY_VT:-vt1}"
+
+# 1. Bring panel backlight to full (kernel boots at 78/255, which looks black).
+for bl in /sys/class/leds/lcd-backlight/brightness /sys/class/backlight/*/brightness; do
+	[ -w "$bl" ] && printf '255' > "$bl" 2>/dev/null || true
+done
+
+# Unblank fb0 if console blanking kicked in.
+[ -w /sys/class/graphics/fb0/blank ] && printf '0' > /sys/class/graphics/fb0/blank 2>/dev/null || true
+
+# Resolve desktop user uid/gid/home.
+if ! id "$USER_NAME" >/dev/null 2>&1; then
+	echo "onyx-omarchy-session: user '$USER_NAME' does not exist" >&2
+	exit 1
+fi
+USER_UID=$(id -u "$USER_NAME")
+USER_GID=$(id -g "$USER_NAME")
+USER_HOME=$(awk -F: -v u="$USER_NAME" '$1 == u { print $6 }' /etc/passwd)
+[ -n "$USER_HOME" ] || USER_HOME="/home/$USER_NAME"
+
+# 2. Prepare XDG_RUNTIME_DIR without systemd-logind.
+RUNTIME_DIR="/run/user/$USER_UID"
+mkdir -p "$RUNTIME_DIR"
+chown "$USER_UID:$USER_GID" "$RUNTIME_DIR"
+chmod 0700 "$RUNTIME_DIR"
+
+XORG_PID=""
+DBUS_PID=""
+LABWC_PID=""
+
+cleanup() {
+	trap - TERM INT HUP EXIT
+	[ -n "$LABWC_PID" ] && kill -TERM "$LABWC_PID" 2>/dev/null || true
+	[ -n "$DBUS_PID" ] && kill -TERM "$DBUS_PID" 2>/dev/null || true
+	[ -n "$XORG_PID" ] && kill -TERM "$XORG_PID" 2>/dev/null || true
+	wait 2>/dev/null || true
+}
+trap cleanup TERM INT HUP EXIT
+
+# 3. Start Xorg on /dev/fb0 (fbdev) as the display host for wlroots' X11 backend.
+mkdir -p /tmp/.X11-unix
+chmod 1777 /tmp/.X11-unix
+rm -f "/tmp/.X${DISPLAY_NUM#:}-lock" "/tmp/.X11-unix/X${DISPLAY_NUM#:}"
+
+Xorg "$DISPLAY_NUM" "$VT_ARG" -nolisten tcp -noreset -keeptty \
+	>/var/log/Xorg.onyx.log 2>&1 &
+XORG_PID=$!
+
+# Wait up to 15s for the X11 socket.
+i=0
+while [ $i -lt 150 ] && [ ! -S "/tmp/.X11-unix/X${DISPLAY_NUM#:}" ]; do
+	kill -0 "$XORG_PID" 2>/dev/null || {
+		echo "onyx-omarchy-session: Xorg exited early (see /var/log/Xorg.onyx.log)" >&2
+		exit 1
+	}
+	sleep 0.1
+	i=$((i + 1))
+done
+if [ ! -S "/tmp/.X11-unix/X${DISPLAY_NUM#:}" ]; then
+	echo "onyx-omarchy-session: timed out waiting for Xorg socket" >&2
+	exit 1
+fi
+
+# Keep fbdev awake and allow local desktop user to connect to :0.
+DISPLAY="$DISPLAY_NUM" xset s off -dpms 2>/dev/null || true
+DISPLAY="$DISPLAY_NUM" xhost "+si:localuser:$USER_NAME" 2>/dev/null || true
+
+# 4. Start a per-user session D-Bus at $XDG_RUNTIME_DIR/bus (replaces systemd --user bus).
+DBUS_SOCK="$RUNTIME_DIR/bus"
+rm -f "$DBUS_SOCK"
+su -s /bin/sh "$USER_NAME" -c \
+	"exec dbus-daemon --session --nofork --address='unix:path=$DBUS_SOCK'" \
+	>/var/log/omarchy-dbus.log 2>&1 &
+DBUS_PID=$!
+
+i=0
+while [ $i -lt 50 ] && [ ! -S "$DBUS_SOCK" ]; do
+	sleep 0.1
+	i=$((i + 1))
+done
+
+# 5. Run Omarchy A's labwc session on wlroots' X11 backend + pixman software renderer.
+su -s /bin/sh "$USER_NAME" -c "
+export HOME='$USER_HOME'
+export USER='$USER_NAME'
+export PATH='/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+export DISPLAY='$DISPLAY_NUM'
+export XDG_RUNTIME_DIR='$RUNTIME_DIR'
+export DBUS_SESSION_BUS_ADDRESS='unix:path=$DBUS_SOCK'
+export OMARCHY_PATH='/usr/share/omarchy'
+export XDG_SESSION_TYPE='wayland'
+export XDG_CURRENT_DESKTOP='labwc'
+export WLR_BACKENDS='x11'
+export WLR_X11_OUTPUTS='1'
+export WLR_RENDERER='pixman'
+export WLR_NO_HARDWARE_CURSORS='1'
+export LIBGL_ALWAYS_SOFTWARE='1'
+export QT_QUICK_BACKEND='software'
+export QT_QPA_PLATFORM='wayland'
+export QT_QPA_PLATFORMTHEME='gtk3'
+export QT_QUICK_FRAME_SYNCHRONOUS_HOVER_INTERVAL='-1'
+export OMARCHY_TOUCH_MODE='1'
+export MOZ_ENABLE_WAYLAND='1'
+export MALLOC_ARENA_MAX='2'
+export MALLOC_TRIM_THRESHOLD_='65536'
+
+# Run first-theme setup if present in Omarchy A.
+[ -x /usr/libexec/arch-ipad-first-theme ] && /usr/libexec/arch-ipad-first-theme || true
+command -v omarchy-toggle-maximize-windows >/dev/null 2>&1 && omarchy-toggle-maximize-windows --apply || true
+
+session_config=\"\$XDG_RUNTIME_DIR/omarchy-xdg-config\"
+mkdir -p \"\$session_config/labwc\"
+export XDG_CONFIG_DIRS=\"\$HOME/.local/state/omarchy/xdg-config:\$session_config:\${XDG_CONFIG_DIRS:-/etc/xdg}\"
+
+# Resize wlroots X11 output from default 1024x768 to onyx native 800x1280 once wayland-0 appears
+(
+  i=0
+  while [ \$i -lt 50 ] && [ ! -S \"\$XDG_RUNTIME_DIR/wayland-0\" ]; do
+    sleep 0.1
+    i=\$((i + 1))
+  done
+  sleep 0.3
+  WAYLAND_DISPLAY=wayland-0 wlr-randr --output X11-1 --custom-mode 800x1280 2>/dev/null || true
+) &
+
+exec /usr/bin/labwc -m
+" >/var/log/omarchy-labwc.log 2>&1 &
+LABWC_PID=$!
+
+wait "$LABWC_PID"

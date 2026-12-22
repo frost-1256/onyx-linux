@@ -1,0 +1,13 @@
+#!/sbin/openrc-run
+description="Omarchy A desktop session (Xorg fbdev + labwc wlroots X11 backend)"
+
+command="/usr/local/libexec/onyx-omarchy-session"
+command_background=true
+pidfile="/run/omarchy-session.pid"
+output_log="/var/log/omarchy-session.log"
+error_log="/var/log/omarchy-session.log"
+
+depend() {
+	need localmount dbus paranoid-net
+	after usbnet mtk-wifi networkmanager
+}

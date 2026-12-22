@@ -1,0 +1,26 @@
+#!/sbin/openrc-run
+description="USB gadget networking (172.16.42.1/24) and host NAT default route"
+
+depend() {
+	need localmount
+	before networkmanager omarchy-session
+}
+
+start() {
+	ebegin "Configuring usb0 (172.16.42.1/24)"
+	ip link set lo up 2>/dev/null || true
+	if ip link show usb0 >/dev/null 2>&1; then
+		ip link set usb0 up 2>/dev/null || true
+		ip addr del 172.16.42.1/16 dev usb0 2>/dev/null || true
+		ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true
+		ip route replace default via 172.16.42.2 dev usb0 mtu 1300 2>/dev/null || true
+		[ -s /etc/resolv.conf ] || printf 'nameserver 1.1.1.1\nnameserver 9.9.9.9\n' > /etc/resolv.conf
+	fi
+	eend 0
+}
+
+stop() {
+	ebegin "Removing USB default route"
+	ip route del default via 172.16.42.2 dev usb0 2>/dev/null || true
+	eend 0
+}

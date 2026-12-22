@@ -1,6 +1,6 @@
 CONFIG_CROSS_COMPILE="aarch64-linux-android-"
 # CONFIG_LOCALVERSION_AUTO is not set
-# CONFIG_FHANDLE is not set
+CONFIG_FHANDLE=y
 CONFIG_UCLAMP_TASK=y
 CONFIG_UCLAMP_GROUPS_COUNT=32
 CONFIG_UCLAMP_MAP_OPP=y
@@ -529,3 +529,23 @@ CONFIG_USB_F_MASS_STORAGE=m
 CONFIG_DEBUG_LIST=y
 CONFIG_PINCTRL_MTK=y
 CONFIG_PINCTRL_MT8168=y
+
+# --- Omarchy / OpenRC / RAM-boot requirements ---
+# Disable Android paranoid networking so non-root users can open AF_INET sockets
+# without requiring gid 3003 (inet); paranoid-net.initd still handles older kernels.
+# CONFIG_ANDROID_PARANOID_NETWORK is not set
+# Built-in USB gadget for diskless RAM-boot initramfs (usb0 before rootfs mounts)
+CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_ECM=y
+CONFIG_USB_F_RNDIS=y
+CONFIG_USB_F_NCM=y
+CONFIG_USB_F_ECM=y
+CONFIG_USB_F_ACM=y
+# Live RAM-boot filesystems (OverlayFS + SquashFS + USB NFSv4 root)
+CONFIG_OVERLAY_FS=y
+CONFIG_SQUASHFS=y
+CONFIG_SQUASHFS_ZLIB=y
+CONFIG_SQUASHFS_XZ=y
+CONFIG_NFS_FS=y
+CONFIG_NFS_V4=y
+CONFIG_ROOT_NFS=y

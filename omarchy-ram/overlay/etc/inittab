@@ -1,0 +1,14 @@
+# OpenRC inittab for Amazon Fire HD 8 (2020) / onyx (replaces systemd PID 1)
+::sysinit:/sbin/openrc sysinit
+::sysinit:/sbin/openrc boot
+::wait:/sbin/openrc default
+
+# Always-on USB debug shell on port 23 (even if an OpenRC service stalls)
+::respawn:/bin/busybox-extras telnetd -F -p 23 -l /bin/sh
+
+# Serial console (MT8168 UART0) and fallback tty2 shell
+ttyMT0::respawn:/sbin/getty -L 921600 ttyMT0 vt100
+tty2::respawn:/sbin/getty 38400 tty2 linux
+
+::ctrlaltdel:/sbin/reboot
+::shutdown:/sbin/openrc shutdown
