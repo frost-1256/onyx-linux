@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Fullscreen Omarchy-styled Wayland layer-shell PIN lockscreen for amazon-onyx.
+
+Uses GtkLayerShell (LAYER_OVERLAY, all edges anchored, exclusive keyboard) so
+nothing behind the lockscreen (including waybar/apps) can be tapped or focused.
+Reads the expected SHA-256 hex digest from stdin (supplied by root wrapper).
+"""
+import hashlib
+import sys
+import time
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, GLib, Gtk, GtkLayerShell
+
+EXPECTED = sys.stdin.readline().strip()
+if not EXPECTED:
+    sys.exit(0)
+
+CSS = b"""
+window {
+    background-color: #101315;
+    color: #dfede5;
+}
+.clock {
+    font-size: 56px;
+    font-weight: bold;
+    color: #dfede5;
+}
+.date {
+    font-size: 18px;
+    color: #8bcbb1;
+    margin-bottom: 18px;
+}
+.dots {
+    font-size: 28px;
+    letter-spacing: 12px;
+    color: #8bcbb1;
+    margin-bottom: 8px;
+}
+.status {
+    font-size: 15px;
+    color: #e06c75;
+    margin-bottom: 14px;
+}
+button.key {
+    background: #142620;
+    color: #dfede5;
+    border: 2px solid #2b5147;
+    border-radius: 14px;
+    font-size: 24px;
+    font-weight: bold;
+    min-width: 82px;
+    min-height: 64px;
+}
+button.key:active {
+    background: #8bcbb1;
+    color: #101315;
+}
+button.action {
+    background: #1b2428;
+    color: #8bcbb1;
+    border: 2px solid #2b5147;
+    border-radius: 14px;
+    font-size: 20px;
+    font-weight: bold;
+    min-width: 82px;
+    min-height: 64px;
+}
+"""
+
+
+class LockWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__()
+        self.pin = ""
+
+        GtkLayerShell.init_for_window(self)
+        GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
+        GtkLayerShell.set_exclusive_zone(self, -1)
+        GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.EXCLUSIVE)
+        for edge in (
+            GtkLayerShell.Edge.TOP,
+            GtkLayerShell.Edge.BOTTOM,
+            GtkLayerShell.Edge.LEFT,
+            GtkLayerShell.Edge.RIGHT,
+        ):
+            GtkLayerShell.set_anchor(self, edge, True)
+
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        outer.set_halign(Gtk.Align.CENTER)
+        outer.set_valign(Gtk.Align.CENTER)
+
+        self.clock_lbl = Gtk.Label()
+        self.clock_lbl.get_style_context().add_class("clock")
+        self.date_lbl = Gtk.Label()
+        self.date_lbl.get_style_context().add_class("date")
+        self._update_clock()
+        GLib.timeout_add_seconds(5, self._update_clock)
+
+        self.dots_lbl = Gtk.Label(label="○ ○ ○ ○")
+        self.dots_lbl.get_style_context().add_class("dots")
+
+        self.status_lbl = Gtk.Label(label=" ")
+        self.status_lbl.get_style_context().add_class("status")
+
+        grid = Gtk.Grid(row_spacing=12, column_spacing=12)
+        grid.set_halign(Gtk.Align.CENTER)
+        rows = [
+            ["1", "2", "3"],
+            ["4", "5", "6"],
+            ["7", "8", "9"],
+            ["CLR", "0", "DEL"],
+        ]
+        for r, row in enumerate(rows):
+            for c, label in enumerate(row):
+                btn = Gtk.Button(label=label)
+                btn.get_style_context().add_class("key" if label.isdigit() else "action")
+                btn.connect("clicked", self._on_btn, label)
+                grid.attach(btn, c, r, 1, 1)
+
+        outer.pack_start(self.clock_lbl, False, False, 0)
+        outer.pack_start(self.date_lbl, False, False, 0)
+        outer.pack_start(self.dots_lbl, False, False, 4)
+        outer.pack_start(self.status_lbl, False, False, 0)
+        outer.pack_start(grid, False, False, 6)
+        self.add(outer)
+
+        self.connect("key-press-event", self._on_key)
+        self.connect("delete-event", lambda *_: True)  # Block close
+        self.show_all()
+
+    def _update_clock(self):
+        self.clock_lbl.set_text(time.strftime("%H:%M"))
+        self.date_lbl.set_text(time.strftime("%A, %b %d"))
+        return True
+
+    def _refresh_dots(self):
+        n = len(self.pin)
+        filled = "● " * n
+        empty = "○ " * max(0, 4 - n)
+        self.dots_lbl.set_text((filled + empty).strip())
+
+    def _check_pin(self):
+        if hashlib.sha256((self.pin + "\n").encode()).hexdigest() == EXPECTED:
+            Gtk.main_quit()
+            return
+        if len(self.pin) >= 4:
+            self.status_lbl.set_text("Wrong PIN")
+            self.pin = ""
+            self._refresh_dots()
+
+    def _on_btn(self, _btn, label):
+        self.status_lbl.set_text(" ")
+        if label == "CLR":
+            self.pin = ""
+        elif label == "DEL":
+            self.pin = self.pin[:-1]
+        elif len(self.pin) < 8:
+            self.pin += label
+        self._refresh_dots()
+        self._check_pin()
+
+    def _on_key(self, _win, event):
+        name = Gdk.keyval_name(event.keyval) or ""
+        if len(name) == 1 and name.isdigit():
+            self._on_btn(None, name)
+        elif name in ("BackSpace",):
+            self._on_btn(None, "DEL")
+        elif name in ("Escape",):
+            self._on_btn(None, "CLR")
+        return True
+
+
+if __name__ == "__main__":
+    LockWindow()
+    Gtk.main()
