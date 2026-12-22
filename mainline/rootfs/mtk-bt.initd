@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+description="MediaTek MT6631 (consys) Bluetooth: /dev/stpbt bridged to BlueZ via VHCI"
+
+supervisor=supervise-daemon
+command=/usr/bin/stpbt-bridge
+output_log=/var/log/mtk-bt.log
+error_log=/var/log/mtk-bt.log
+# a WMT chip reset makes the bridge exit; come back after the MCU recovers
+respawn_delay=5
+respawn_max=0
+
+depend() {
+	need localmount mtk-wifi
+	before bluetooth
+}
+
+start_pre() {
+	modprobe -a hci_vhci bt_drv || return 1
+	m=$(onyx-idme bt_mac_addr | sed -n 's/^\([0-9A-Fa-f]\{12\}\)$/\1/p' | sed 's/../&:/g; s/:$//')
+	command_args="-w /run/mtk-connsys-ready ${m:+-a $m} ${STPBT_BRIDGE_ARGS}"
+}

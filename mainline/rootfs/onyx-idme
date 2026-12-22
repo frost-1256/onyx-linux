@@ -1,0 +1,6 @@
+#!/bin/sh
+# A full 16-byte value runs into the next field name, hence the loose match.
+# Print a field of Amazon's idme block (eMMC boot1): onyx-idme mac_addr
+u=$(grep -lx DEVNAME=mmcblk0boot1 /sys/class/block/*/uevent) || exit 1
+head -c 16384 "/dev/$(basename "$(dirname "$u")")" | tr '\000' '\n' |
+	awk -v k="(^|[^_])$1\$" '$0 ~ k { f = 1; next } f && length($0) >= 8 { print; exit }'

@@ -1,0 +1,22 @@
+#!/bin/sh
+# USB gadget networking (NCM + ACM) like postmarketOS: the tablet is
+# 172.16.42.1, the host gets 172.16.42.2 from udhcpd. ssh user@172.16.42.1
+g=/sys/kernel/config/usb_gadget/onyx
+[ -d $g ] && exit 0
+mount -t configfs none /sys/kernel/config 2>/dev/null
+mkdir -p $g/strings/0x409 $g/configs/c.1/strings/0x409
+# Linux Foundation composite gadget; 18d1:d001 shows up as "Nexus 4 (fastboot)"
+echo 0x1d6b > $g/idVendor
+echo 0x0104 > $g/idProduct
+echo onyx-pmos > $g/strings/0x409/serialnumber
+echo postmarketOS > $g/strings/0x409/manufacturer
+echo "Fire HD 8 (onyx)" > $g/strings/0x409/product
+echo "NCM+ACM" > $g/configs/c.1/strings/0x409/configuration
+mkdir $g/functions/ncm.usb0 $g/functions/acm.usb0
+ln -s $g/functions/ncm.usb0 $g/configs/c.1/
+ln -s $g/functions/acm.usb0 $g/configs/c.1/
+echo "$(ls /sys/class/udc | head -1)" > $g/UDC
+sleep 1
+ip addr add 172.16.42.1/24 dev usb0
+ip link set usb0 up
+udhcpd /etc/udhcpd-usb0.conf

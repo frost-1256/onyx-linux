@@ -1,0 +1,52 @@
+#!/sbin/openrc-run
+description="MediaTek MT6631 (consys) Wi-Fi, onyx 6.18 modules"
+
+depend() {
+	need localmount
+	after udev-settle modules
+	before networkmanager
+}
+
+mac() { onyx-idme "$1" | sed -n 's/^\([0-9A-Fa-f]\{12\}\)$/\1/p' | sed 's/../&:/g; s/:$//'; }
+
+start() {
+	ebegin "Loading the consys core"
+	# Names the driver asks for that the vendor image does not have; without
+	# them request_firmware() fails.
+	[ -s /lib/firmware/wifi.cfg ] || echo "# gen4m driver defaults" > /lib/firmware/wifi.cfg
+	[ -s /lib/firmware/txpowerctrl.cfg ] || echo "# gen4m driver defaults" > /lib/firmware/txpowerctrl.cfg
+	[ -e /lib/firmware/WIFI_RAM_CODE_soc1_0_1a_1 ] ||
+		ln -s WIFI_RAM_CODE_soc1_0_1a_1.bin /lib/firmware/WIFI_RAM_CODE_soc1_0_1a_1
+	[ -s /lib/firmware/mtsoc1_0_patch_e1_hdr.bin ] ||
+		cp /lib/firmware/soc1_0_patch_mcu_1a_1_hdr.bin /lib/firmware/mtsoc1_0_patch_e1_hdr.bin
+
+	# The driver has no NVRAM here and makes up an address at every boot:
+	# use the tablet's own one. Its other interfaces are for Android.
+	mkdir -p /run/NetworkManager/conf.d
+	{
+		printf '[keyfile]\nunmanaged-devices=interface-name:usb*;interface-name:ap0;interface-name:wlan1;interface-name:p2p0\n'
+		printf '[device]\nwifi.scan-rand-mac-address=no\n'
+		m=$(mac mac_addr)
+		[ -z "$m" ] || printf '[connection]\nwifi.cloned-mac-address=%s\n' "$m"
+	} > /run/NetworkManager/conf.d/60-onyx.conf
+
+	rm -f /run/mtk-connsys-ready
+	modprobe wmt_drv
+	eend $? || return 1
+
+	# About 3 s; not worth holding up the boot
+	(
+		WMTBOOT_SKIP_CLEANUP=1 timeout 60 wmtboot init 0x23
+		# The WLAN modules bind to the core once it is set up
+		modprobe wmt_chrdev_wifi && modprobe wlan_drv_gen4m
+		touch /run/mtk-connsys-ready
+		timeout 60 wmtboot on
+	) > /var/log/mtk-wifi.log 2>&1 &
+	return 0
+}
+
+stop() {
+	rm -f /run/mtk-connsys-ready
+	[ ! -e /dev/wmtWifi ] || printf 0 > /dev/wmtWifi
+	return 0
+}

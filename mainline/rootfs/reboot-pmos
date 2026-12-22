@@ -1,0 +1,12 @@
+#!/bin/sh
+# Reboot once into the rescue U-Boot (fastboot) of the recovery partition: LK
+# starts recovery when misc holds "boot-recovery", and clears it. The next plain
+# reboot starts the normal system again. The name is from when recovery held the
+# only way into postmarketOS.
+set -e
+for u in /sys/class/block/mmcblk0p*/uevent; do
+	grep -qx PARTNAME=misc "$u" && misc=/dev/$(basename "$(dirname "$u")")
+done
+[ -b "${misc:-}" ] || { echo "misc partition not found" >&2; exit 1; }
+printf 'boot-recovery\0' | dd of="$misc" conv=notrunc,fsync 2>/dev/null
+exec reboot
