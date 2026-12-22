@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Amazon Fire HD 8 (10th generation, KFONWI, "onyx", 2 GiB) - U-Boot.
+ *
+ * U-Boot runs as the "kernel" of an Android boot image loaded by the stock
+ * (kaeru-patched) LK. MT8168 has the register map, clocks, pinctrl and power
+ * domains of MT8365, so this builds on mt8365.dtsi. Pin groups are those of
+ * the 6.18 onyx DT (hanaretamae/android_kernel_amazon_mt8168, lineage-24).
+ *
+ * Memory: LK reports 2 GiB at 0x40000000, but reserves the TEE
+ * (0xb87a0000-0xc0000000), the framebuffer (0xb7850000, 800x1280x4, three
+ * buffers) and several mblocks between 0xb3000000 and 0xb8700000. U-Boot only
+ * gets the RAM below 0xb3000000, so its relocation never lands there.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/phy/phy.h>
+#include <dt-bindings/pinctrl/mt8365-pinfunc.h>
+#include "mt8365.dtsi"
+#include "mt6357.dtsi"
+
+/ {
+	model = "Amazon Fire HD 8 (10th generation, onyx)";
+	compatible = "amazon,onyx", "mediatek,mt8168", "mediatek,mt8365";
+
+	/* LK picks the appended DTB whose "version" matches IDME board_id. */
+	version = "pvt1_1";
+
+	aliases {
+		mmc0 = &mmc0;
+		mmc1 = &mmc1;
+		serial0 = &uart0;
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		/* LK asserts when /chosen has no bootargs. */
+		bootargs = "console=tty0";
+		stdout-path = &framebuffer0;
+
+		/* The buffer LK leaves the panel scanning out (atag,videolfb). */
+		framebuffer0: framebuffer@b7850000 {
+			compatible = "simple-framebuffer";
+			reg = <0 0xb7850000 0 (800 * 1280 * 4)>;
+			width = <800>;
+			height = <1280>;
+			stride = <(800 * 4)>;
+			format = "a8r8g8b8";
+		};
+	};
+
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0 0x40000000 0 0x73000000>;
+	};
+
+	/*
+	 * LK appends its mblock reservations (TEE, framebuffer, log_store)
+	 * here in the copy it passes in x0; U-Boot itself does not use it.
+	 */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+	};
+};
+
+&mmc0 {
+	bus-width = <8>;
+	cap-mmc-highspeed;
+	max-frequency = <52000000>;
+	no-sd;
+	no-sdio;
+	non-removable;
+	pinctrl-0 = <&mmc0_default_pins>;
+	pinctrl-names = "default";
+	vmmc-supply = <&mt6357_vemc_reg>;
+	vqmmc-supply = <&mt6357_vio18_reg>;
+	status = "okay";
+};
+
+/* microSD: 4 bits, VMCH card supply, VMC signalling, card detect GPIO 7. */
+&mmc1 {
+	bus-width = <4>;
+	cap-sd-highspeed;
+	cd-gpios = <&pio 7 GPIO_ACTIVE_HIGH>;
+	max-frequency = <50000000>;
+	no-mmc;
+	no-sdio;
+	pinctrl-0 = <&mmc1_default_pins>;
+	pinctrl-names = "default";
+	vmmc-supply = <&mt6357_vmch_reg>;
+	vqmmc-supply = <&mt6357_vmc_reg>;
+	status = "okay";
+};
+
+&mt6357_vmc_reg {
+	regulator-max-microvolt = <3000000>;
+};
+
+&mt6357_vmch_reg {
+	regulator-max-microvolt = <3000000>;
+};
+
+&pio {
+	mmc0_default_pins: mmc0-default-pins {
+		clk-pins {
+			pinmux = <MT8365_PIN_99_MSDC0_CLK__FUNC_MSDC0_CLK>;
+			bias-pull-down;
+		};
+
+		cmd-dat-pins {
+			pinmux = <MT8365_PIN_103_MSDC0_DAT0__FUNC_MSDC0_DAT0>,
+				 <MT8365_PIN_102_MSDC0_DAT1__FUNC_MSDC0_DAT1>,
+				 <MT8365_PIN_101_MSDC0_DAT2__FUNC_MSDC0_DAT2>,
+				 <MT8365_PIN_100_MSDC0_DAT3__FUNC_MSDC0_DAT3>,
+				 <MT8365_PIN_96_MSDC0_DAT4__FUNC_MSDC0_DAT4>,
+				 <MT8365_PIN_95_MSDC0_DAT5__FUNC_MSDC0_DAT5>,
+				 <MT8365_PIN_94_MSDC0_DAT6__FUNC_MSDC0_DAT6>,
+				 <MT8365_PIN_93_MSDC0_DAT7__FUNC_MSDC0_DAT7>,
+				 <MT8365_PIN_98_MSDC0_CMD__FUNC_MSDC0_CMD>;
+			input-enable;
+			bias-pull-up;
+		};
+
+		rst-pins {
+			pinmux = <MT8365_PIN_97_MSDC0_RSTB__FUNC_MSDC0_RSTB>;
+			bias-pull-up;
+		};
+	};
+
+	mmc1_default_pins: mmc1-default-pins {
+		cd-pins {
+			pinmux = <MT8365_PIN_7_GPIO7__FUNC_GPIO7>;
+			bias-pull-up;
+		};
+
+		clk-pins {
+			pinmux = <MT8365_PIN_88_MSDC1_CLK__FUNC_MSDC1_CLK>;
+			drive-strength = <4>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+
+		cmd-dat-pins {
+			pinmux = <MT8365_PIN_89_MSDC1_DAT0__FUNC_MSDC1_DAT0>,
+				 <MT8365_PIN_90_MSDC1_DAT1__FUNC_MSDC1_DAT1>,
+				 <MT8365_PIN_91_MSDC1_DAT2__FUNC_MSDC1_DAT2>,
+				 <MT8365_PIN_92_MSDC1_DAT3__FUNC_MSDC1_DAT3>,
+				 <MT8365_PIN_87_MSDC1_CMD__FUNC_MSDC1_CMD>;
+			input-enable;
+			drive-strength = <4>;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+	};
+
+	uart0_pins: uart0-pins {
+		pins {
+			pinmux = <MT8365_PIN_35_URXD0__FUNC_URXD0>,
+				 <MT8365_PIN_36_UTXD0__FUNC_UTXD0>;
+		};
+	};
+};
+
+&pwrap {
+	status = "okay";
+};
+
+&ssusb {
+	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
+	phys = <&u2port0 PHY_TYPE_USB2>;
+	vusb33-supply = <&mt6357_vusb33_reg>;
+	status = "okay";
+};
+
+&u3phy {
+	status = "okay";
+};
+
+&uart0 {
+	pinctrl-0 = <&uart0_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};

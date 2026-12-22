@@ -7,3 +7,6 @@
 *.ko
 kernel-fix*
 rootfs-*
+__pycache__/
+/uboot/fbtest/*.bin
+/uboot/fbtest/*.elf
