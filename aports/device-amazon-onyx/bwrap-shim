@@ -19,7 +19,7 @@
 # matters.
 while [ $# -gt 0 ]; do
 	case "$1" in
-		/usr/libexec/glycin-loaders/*) exec "$@" ;;
+		/usr/libexec/glycin-loaders/*|/usr/lib/glycin-loaders/*) exec "$@" ;;
 	esac
 	shift
 done

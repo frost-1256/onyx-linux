@@ -15,8 +15,9 @@ Android **4.14.87** kernel with **OpenRC** — supporting both **diskless RAM bo
 | Boot (eMMC Standalone) | Working | `boot-omarchy-disk.img` on `boot` (`mmcblk0p14`) using `kernel-fix11`, mounts `/dev/mmcblk0p19` (`25G` ext4) |
 | Display (`800x1280`) | Working | MTK `fbdev` (`/dev/fb0`) → `Xorg` (`fbdev`) + `fbkick` (`FBIOPAN_DISPLAY` 30 Hz) → `labwc` (`WLR_BACKENDS=x11`, `WLR_RENDERER=pixman`) + `wlr-randr 800x1280` |
 | Touchscreen & Buttons | Working | `goodix-ts` (`/dev/input/event3`) via `xf86-input-evdev` with `Mode "Absolute"` + `IgnoreRelativeAxes "true"`; keypad on `/dev/input/event1` |
-| Desktop Shell & Apps | Working | `labwc`, `waybar` + `fuzzel` (Omarchy palette), `foot`, `wvkbd-mobintl` on-screen keyboard, Firefox |
-| Wi-Fi (`wlan0`) | Working | MT6631 CONNSYS via `wmt_drv.ko`, `wmt_chrdev_wifi.ko`, patched `onyx_shim.ko`, `wlan_drv_gen4m.ko`, `wmtboot init 0x23`, `wpa_supplicant` + `udhcpc` |
+| Desktop Shell & Apps | Working | `labwc`, `waybar` + `fuzzel` + `swaybg` (Omarchy Tokyo Night wallpaper & touch menu), `foot`, `wvkbd-mobintl` on-screen keyboard, Firefox |
+| Screen Lock & Sleep | Working | `onyx-powerd` listens for `KEY_POWER` (`/dev/input/event1`), toggles backlight `0`/`255`, and locks with `wvkbd`-compatible `fuzzel --dmenu --password` (`onyx-lockscreen`) |
+| Wi-Fi (`wlan0`) | Working | MT6631 CONNSYS via `wmt_drv.ko`, `wmt_chrdev_wifi.ko`, patched `onyx_shim.ko`, `wlan_drv_gen4m.ko`, `wmtboot init 0x23`, `wpa_supplicant` + `udhcpc` + auto-connect on boot |
 | USB Networking | Working | ConfigFS CDC-NCM (`usb0`, `172.16.42.1/24`), native on macOS and Linux |
 | Battery & Charging | Working | `/sys/class/power_supply/battery` (`status`, `capacity`) |
 | Audio | Detected | ALSA card `0 [mtsndcard]: mt-snd-card` |
@@ -35,7 +36,7 @@ Android **4.14.87** kernel with **OpenRC** — supporting both **diskless RAM bo
    * Solution:
      * Side-by-side Alpine `aarch64` musl OpenRC (`0.55.1`) + `busybox-openrc` installed at `/sbin/init` (with `/lib/libc.musl-aarch64.so.1 -> ld-musl-aarch64.so.1`, zero conflict with Arch's glibc).
      * Touch input uses `xf86-input-evdev` with static `InputDevice` entries and `AutoAddDevices "false"` (no `udevd` needed).
-     * `bwrap-shim` in `/usr/local/bin/bwrap` works around missing `openat2()` for GTK/glycin loaders.
+     * `bwrap-shim` in `/usr/local/bin/bwrap` matches both `/usr/libexec/glycin-loaders/*` (Alpine) and `/usr/lib/glycin-loaders/*` (Arch Linux ARM), fixing `swaybg` wallpapers and GTK image loading without `openat2()`.
      * `DisableSandbox` in `/etc/pacman.conf` disables Landlock sandboxing in `pacman`.
      * Quickshell (`qs`) loads `shell.qml` but stalls in `pipe_wait` with `<defunct>` helper children on 4.14 (Qt 6.11 `QProcess`/missing `pidfd_open`); native Wayland `waybar` + `fuzzel` styled in Omarchy's palette (`#101315` / `#142620` / `#8bcbb1`) provide the top bar and touch launcher.
      * [config-amazon-onyx.aarch64](../aports/linux-amazon-onyx/config-amazon-onyx.aarch64) has been updated with `CONFIG_FHANDLE=y`, built-in USB ConfigFS, `CONFIG_OVERLAY_FS=y`, `CONFIG_SQUASHFS=y`, `CONFIG_NFS_FS=y`/`CONFIG_NFS_V4=y`, and `# CONFIG_ANDROID_PARANOID_NETWORK is not set` for future kernel builds.
