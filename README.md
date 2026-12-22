@@ -2,6 +2,13 @@
 
 postmarketOS port for the Amazon Fire HD 8 10th Gen (MT8168 + MT6631 consys).
 
+There are two ports here:
+
+- **[`mainline/`](mainline/README.md)**: Linux 6.18 with GPU acceleration and
+  Phosh (Wayland), started by U-Boot ([`uboot/`](uboot)).
+- `aports/`, `tools/`: Amazon's 4.14 kernel with X11 on the framebuffer. The
+  rest of this file is about this one.
+
 ---
 
 ## Status
@@ -24,8 +31,8 @@ postmarketOS port for the Amazon Fire HD 8 10th Gen (MT8168 + MT6631 consys).
 
 **Known gaps**
 
-- Bluetooth, GPS and FM share the same MCU but are not wired up yet
-  (`mtk-wifi` only powers on the WIFI function).
+- Bluetooth is wired up (`mtk-bt`, see below) but not yet verified on
+  hardware. GPS and FM share the same MCU and are not wired up.
 - No GPU/DRM driver: Xorg runs on `fbdev` (`/dev/fb0`), so there is no GL and
   no Wayland compositor. See the desktop section for what that rules out.
 - The `bwrap` shim means flatpak apps started from a shell run unsandboxed;
@@ -56,6 +63,20 @@ and `fbdemo kick` forces a display commit after mode changes.
 entries for Wi-Fi setup (`nmtui`), Network connections (`nm-connection-editor`),
 Settings (`mate-control-center`), Firefox, Caja, a terminal and the keyboard.
 `nm-applet` runs in the tray, and icons work via the `bwrap` shim (see below).
+
+## GPU and Wayland
+
+Not with this kernel. The GPU is a Mali-G52 (Bifrost). Amazon's 4.14 tree has
+the Mali kbase driver r16p0, but the matching userspace is 32-bit Android only,
+and the display is driven by MediaTek's own fbdev/DDP code, without DRM.
+
+- **Mainline kernel**: the sibling SoC MT8365 is supported by mainline Linux,
+  with panfrost and a DRM display driver. This is done: see
+  [`mainline/`](mainline/README.md).
+- **libhybris on LineageOS' 4.14.357 kernel** (kbase r25p0, 64-bit blobs) would
+  need an Android container for the gralloc services. Not tried.
+- **Software Wayland inside X11** (`WLR_BACKENDS=x11 WLR_RENDERER=pixman`, e.g.
+  labwc or cage) should run here without a GPU. Not tried.
 
 ## Why Wi-Fi did not work before
 
@@ -91,6 +112,50 @@ which times out the Wi-Fi power-on. `mtk-wifi` therefore creates:
 | `wifi.cfg`, `txpowerctrl.cfg` | one comment line (driver defaults) |
 | `WIFI_RAM_CODE_soc1_0_1a_1` | symlink to `WIFI_RAM_CODE_soc1_0_1a_1.bin` |
 | `mtsoc1_0_patch_e1_hdr.bin` | copy of `soc1_0_patch_mcu_1a_1_hdr.bin` (the WiFi ROM patch) |
+
+## Bluetooth: `stpbt-bridge` (untested on hardware)
+
+The stock `bt_drv.ko` (FireOS vendor partition, 4.14.87, loads like the Wi-Fi
+modules: every import is exported by `wmt_drv`) is MediaTek's
+`stp_chrdev_bt.c`. It creates `/dev/stpbt`:
+
+- `open()` calls `mtk_wcn_wmt_func_on(WMTDRV_TYPE_BT)` (WMT downloads the BT
+  RAM patch) and fails with `EIO` until STP is ready;
+- `write()` hands the buffer to `mtk_wcn_stp_send_data(..., BT_TASK_INDX)`;
+- `read()` returns raw bytes from the STP BT queue;
+- after a whole-chip reset `read()` returns `04 10 01 00` (HCI Hardware Error)
+  and `write()` fails with `EIO`.
+
+So the device carries an **H:4 byte stream** (packet type byte included),
+which is what Android's `libbluetooth_mtk` uses as its H4 fd. There is no Linux
+HCI driver for it, so `stpbt-bridge` creates a `/dev/vhci` controller and
+copies packets both ways, re-framing the stpbt stream into whole H:4 packets
+(vhci takes exactly one per `write()`). BlueZ then sees a normal `hci0`.
+
+Pieces:
+
+| Piece | What it does |
+| --- | --- |
+| kernel config | `CONFIG_BT`, BR/EDR + LE, RFCOMM/BNEP/HIDP, `CONFIG_BT_HCIVHCI` |
+| `mtk-wifi` | touches `/run/mtk-connsys-ready` once `wmtboot init` is done |
+| `mtk-bt` (OpenRC, supervise-daemon) | `insmod bt_drv.ko`, runs `stpbt-bridge -w /run/mtk-connsys-ready`, respawns after a chip reset |
+| `bluetooth` | BlueZ `bluetoothd`, enabled in the default runlevel |
+
+BD address: the bridge programs it with the MediaTek vendor command `0xFC1A`
+from `/proc/idme/bt_mac_addr` (what FireOS' `btmac` reads), or from
+`STPBT_BRIDGE_ARGS="-a XX:XX:XX:XX:XX:XX"` in `/etc/conf.d/mtk-bt`. Without
+either the controller keeps its eFUSE address.
+
+Bring-up check on the device (stop `mtk-bt` first):
+
+```
+stpbt-bridge -t          # HCI Reset / Read Local Version / Read BD_ADDR
+rc-service mtk-bt start; bluetoothctl show
+```
+
+`CONFIG_ANDROID_PARANOID_NETWORK` does not restrict `AF_BLUETOOTH` here: the
+check in `net/bluetooth/af_bluetooth.c` is behind `CONFIG_PARANOID_NETWORK`,
+which does not exist in this tree.
 
 ## Userspace: `tools/wmtboot.c`
 
@@ -160,6 +225,9 @@ return 0 without touching registers.
 aports/linux-amazon-onyx/     kernel package (config + patches)
 aports/device-amazon-onyx/    device package (init script, NM config, wmtboot)
 tools/wmtboot.c               wmt_loader/wmt_launcher replacement
+tools/stpbt-bridge.c          Bluetooth: /dev/stpbt <-> BlueZ (vhci)
+mainline/                     Linux 6.18 + Phosh port: DTS, patches, rootfs, tools
+uboot/                        U-Boot for onyx, started by the stock LK
 build-x11-zip.py              builds the flashable pmOS zip
 pack-boot.py                  boot image packing
 ```
