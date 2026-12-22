@@ -166,9 +166,10 @@ cp -a /inputs/vendor/modules/*.ko /work/root/lib/modules/4.14.87/vendor/
 # Apply onyx OpenRC + Xorg-fbdev/evdev/labwc + paranoid-net + mtk-wifi + bwrap-shim overlay
 python3 /repo/omarchy-ram/stage-omarchy-openrc.py /work/root --wmtboot /work/wmtboot
 
-# Disk fstab + set root & tablet passwords to 147147
+# Disk fstab + set root & tablet passwords (override via OMARCHY_PASS env var)
 printf '/dev/mmcblk0p19 / ext4 defaults,noatime 0 1\n' > /work/root/etc/fstab
-chroot /work/root /bin/sh -c 'echo "root:147147" | chpasswd && echo "tablet:147147" | chpasswd'
+OMARCHY_PASS="${OMARCHY_PASS:-changeme}"
+chroot /work/root /bin/sh -c "echo \"root:$OMARCHY_PASS\" | chpasswd && echo \"tablet:$OMARCHY_PASS\" | chpasswd"
 
 # Clean only pacman download cache
 rm -rf /work/root/var/cache/pacman/pkg/*
